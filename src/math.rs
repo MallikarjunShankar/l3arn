@@ -413,3 +413,52 @@ pub(crate) fn solve_cholesky(a: &Array2<f64>, b: &Array1<f64>) -> Result<Array1<
 
     Ok(scaled)
 }
+
+pub(crate) fn sigmoid(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
+    }
+}
+
+fn validate_values(values: &Array1<f64>) -> Result<()> {
+    if values.is_empty() {
+        return Err(MlError::EmptyInput {
+            context: "values array is empty".to_string(),
+        });
+    }
+    if values.iter().any(|v| !v.is_finite()) {
+        return Err(MlError::NonFiniteValue {
+            context: "values array".to_string(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn log_sum_exp(values: &Array1<f64>) -> Result<f64> {
+    validate_values(values)?;
+
+    let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let sum: f64 = values.iter().map(|v| (v - max).exp()).sum();
+    let result = max + sum.ln();
+
+    if !result.is_finite() {
+        return Err(MlError::NonFiniteValue {
+            context: "log-sum-exp result is not representable as a finite f64".to_string(),
+        });
+    }
+
+    Ok(result)
+}
+
+pub(crate) fn softmax(values: &Array1<f64>) -> Result<Array1<f64>> {
+    validate_values(values)?;
+
+    let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let exps = values.mapv(|v| (v - max).exp());
+    let sum = exps.sum();
+
+    Ok(exps / sum)
+}
