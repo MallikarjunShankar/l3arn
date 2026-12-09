@@ -674,3 +674,164 @@ impl OneHotEncoder {
         })
     }
 }
+
+fn max_output_elements() -> u128 {
+    (isize::MAX as u128) / (std::mem::size_of::<f64>() as u128)
+}
+
+fn polynomial_output_width(n_features: usize, degree: usize, include_bias: bool) -> Result<usize> {
+    let limit = max_output_elements();
+    let overflow = || MlError::InvalidParameter {
+        name: "degree",
+        reason: format!(
+            "polynomial expansion of {n_features} features to degree {degree} is too large"
+        ),
+    };
+
+    let n = n_features as u128;
+    let mut count: u128 = 1;
+    if n_features == 1 {
+        count = (degree as u128) + 1;
+    } else {
+        for k in 1..=(degree as u128) {
+            count = count
+                .checked_mul(n + k)
+                .ok_or_else(overflow)?
+                / k;
+            if count > limit {
+                return Err(overflow());
+            }
+        }
+    }
+    if count > limit {
+        return Err(overflow());
+    }
+
+    let width = (count - 1) + u128::from(include_bias);
+    if width > limit {
+        return Err(overflow());
+    }
+    Ok(width as usize)
+}
+
+fn polynomial_terms(n_features: usize, degree: usize) -> Vec<Vec<usize>> {
+    let mut terms = Vec::new();
+    for d in 1..=degree {
+        let mut idx = vec![0usize; d];
+        loop {
+            terms.push(idx.clone());
+            let mut pos = None;
+            for i in (0..d).rev() {
+                if idx[i] + 1 < n_features {
+                    pos = Some(i);
+                    break;
+                }
+            }
+            match pos {
+                Some(i) => {
+                    idx[i] += 1;
+                    let v = idx[i];
+                    for k in (i + 1)..d {
+                        idx[k] = v;
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+    terms
+}
+
+#[derive(Debug, Clone)]
+pub struct PolynomialFeatures {
+    degree: usize,
+    include_bias: bool,
+    n_features: Option<usize>,
+}
+
+impl Default for PolynomialFeatures {
+    fn default() -> Self {
+        Self {
+            degree: 2,
+            include_bias: false,
+            n_features: None,
+        }
+    }
+}
+
+impl PolynomialFeatures {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_degree(mut self, degree: usize) -> Self {
+        self.degree = degree;
+        self
+    }
+
+    pub fn with_include_bias(mut self, include_bias: bool) -> Self {
+        self.include_bias = include_bias;
+        self
+    }
+
+    pub fn n_input_features(&self) -> Option<usize> {
+        self.n_features
+    }
+}
+
+impl Transformer for PolynomialFeatures {
+    fn fit(&mut self, x: &Array2<f64>) -> Result<()> {
+        if self.degree == 0 {
+            return Err(MlError::InvalidParameter {
+                name: "degree",
+                reason: "must be at least 1".to_string(),
+            });
+        }
+        validate_fit_input(x)?;
+        polynomial_output_width(x.ncols(), self.degree, self.include_bias)?;
+
+        self.n_features = Some(x.ncols());
+        Ok(())
+    }
+
+    fn transform(&self, x: &Array2<f64>) -> Result<Array2<f64>> {
+        let n_features = self.n_features.ok_or(MlError::NotFitted {
+            estimator: "PolynomialFeatures",
+        })?;
+        validate_apply_input(x, n_features)?;
+
+        let width = polynomial_output_width(n_features, self.degree, self.include_bias)?;
+        let rows = x.nrows();
+        match rows.checked_mul(width) {
+            Some(total) if (total as u128) <= max_output_elements() => {}
+            _ => {
+                return Err(MlError::InvalidParameter {
+                    name: "degree",
+                    reason: format!(
+                        "expanded matrix of {rows} rows and {width} columns is too large"
+                    ),
+                });
+            }
+        }
+
+        let terms = polynomial_terms(n_features, self.degree);
+        let offset = usize::from(self.include_bias);
+        let mut out = Array2::<f64>::zeros((rows, width));
+
+        for i in 0..rows {
+            if self.include_bias {
+                out[[i, 0]] = 1.0;
+            }
+            for (t, term) in terms.iter().enumerate() {
+                let mut product = 1.0_f64;
+                for &f in term {
+                    product *= x[[i, f]];
+                }
+                out[[i, offset + t]] = product;
+            }
+        }
+
+        check_output(&out, "polynomial expansion")?;
+        Ok(out)
+    }
+}
