@@ -208,3 +208,208 @@ pub(crate) fn solve_qr(a: &Array2<f64>, b: &Array1<f64>) -> Result<Array1<f64>> 
 
     Ok(scaled)
 }
+
+fn validate_square(a: &Array2<f64>) -> Result<usize> {
+    let (m, n) = a.dim();
+
+    if m == 0 || n == 0 {
+        return Err(MlError::EmptyInput {
+            context: "matrix has no rows or no columns".to_string(),
+        });
+    }
+    if m != n {
+        return Err(MlError::ShapeMismatch {
+            expected: "a square matrix".to_string(),
+            actual: format!("a {m}x{n} matrix"),
+        });
+    }
+    if a.iter().any(|v| !v.is_finite()) {
+        return Err(MlError::NonFiniteValue {
+            context: "coefficient matrix".to_string(),
+        });
+    }
+
+    Ok(n)
+}
+
+fn cholesky_scaled(a: &Array2<f64>) -> Result<(Array2<f64>, i32)> {
+    let n = validate_square(a)?;
+
+    let a_max = max_abs(a.iter());
+    if a_max == 0.0 {
+        return Err(MlError::Singular {
+            context: "matrix is entirely zero and not positive definite".to_string(),
+        });
+    }
+    let ea = exponent(a_max);
+    let e = ea - (ea & 1);
+
+    let s = a.mapv(|v| scale_pow2(v, -e));
+    if a
+        .iter()
+        .zip(s.iter())
+        .any(|(before, after)| *before != 0.0 && *after == 0.0)
+    {
+        return Err(MlError::Singular {
+            context: "input scaling lost a nonzero matrix value due to floating-point underflow"
+                .to_string(),
+        });
+    }
+
+    let s_max = max_abs(s.iter());
+    let sym_tol = n as f64 * f64::EPSILON * s_max;
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if (s[[i, j]] - s[[j, i]]).abs() > sym_tol {
+                return Err(MlError::InvalidParameter {
+                    name: "a",
+                    reason: format!("matrix is not symmetric at ({i}, {j})"),
+                });
+            }
+        }
+    }
+
+    let max_diag = (0..n).map(|i| s[[i, i]]).fold(0.0_f64, f64::max);
+    let pivot_tol = n as f64 * f64::EPSILON * max_diag;
+
+    let mut l = Array2::<f64>::zeros((n, n));
+    for j in 0..n {
+        let mut sum = s[[j, j]];
+        for k in 0..j {
+            sum -= l[[j, k]] * l[[j, k]];
+        }
+        if !(sum > pivot_tol) {
+            return Err(MlError::Singular {
+                context: format!(
+                    "matrix is not positive definite or is numerically singular (pivot {j})"
+                ),
+            });
+        }
+        let d = sum.sqrt();
+        l[[j, j]] = d;
+
+        for i in (j + 1)..n {
+            let mut sum = 0.5 * (s[[i, j]] + s[[j, i]]);
+            for k in 0..j {
+                sum -= l[[i, k]] * l[[j, k]];
+            }
+            let value = sum / d;
+            if !value.is_finite() {
+                return Err(MlError::NonFiniteValue {
+                    context: format!("Cholesky entry ({i}, {j}) became non-finite"),
+                });
+            }
+            l[[i, j]] = value;
+        }
+    }
+
+    Ok((l, e))
+}
+
+pub(crate) fn cholesky(a: &Array2<f64>) -> Result<Array2<f64>> {
+    let (ls, e) = cholesky_scaled(a)?;
+    let h = e / 2;
+
+    let l = ls.mapv(|v| scale_pow2(v, h));
+    if l.iter().any(|v| !v.is_finite()) {
+        return Err(MlError::Singular {
+            context: "Cholesky factor is not representable as finite f64 values".to_string(),
+        });
+    }
+    if ls
+        .iter()
+        .zip(l.iter())
+        .any(|(before, after)| *before != 0.0 && *after == 0.0)
+    {
+        return Err(MlError::Singular {
+            context: "Cholesky factor entry underflowed to zero and is not representable at f64 precision"
+                .to_string(),
+        });
+    }
+
+    Ok(l)
+}
+
+pub(crate) fn solve_cholesky(a: &Array2<f64>, b: &Array1<f64>) -> Result<Array1<f64>> {
+    let n = validate_square(a)?;
+
+    if b.len() != n {
+        return Err(MlError::ShapeMismatch {
+            expected: format!("right-hand side of length {n}"),
+            actual: format!("right-hand side of length {}", b.len()),
+        });
+    }
+    if b.iter().any(|v| !v.is_finite()) {
+        return Err(MlError::NonFiniteValue {
+            context: "right-hand side".to_string(),
+        });
+    }
+
+    let (l, e) = cholesky_scaled(a)?;
+
+    let b_max = max_abs(b.iter());
+    let eb = if b_max == 0.0 { 0 } else { exponent(b_max) };
+    let bs = b.mapv(|v| scale_pow2(v, -eb));
+    if b
+        .iter()
+        .zip(bs.iter())
+        .any(|(before, after)| *before != 0.0 && *after == 0.0)
+    {
+        return Err(MlError::Singular {
+            context: "input scaling lost a nonzero right-hand side value due to floating-point underflow"
+                .to_string(),
+        });
+    }
+
+    let mut y = Array1::<f64>::zeros(n);
+    for i in 0..n {
+        let mut sum = bs[i];
+        for k in 0..i {
+            sum -= l[[i, k]] * y[k];
+        }
+        let yi = sum / l[[i, i]];
+        if !yi.is_finite() {
+            return Err(MlError::Singular {
+                context: "forward substitution overflowed; matrix is numerically singular"
+                    .to_string(),
+            });
+        }
+        y[i] = yi;
+    }
+
+    let mut x = Array1::<f64>::zeros(n);
+    for i in (0..n).rev() {
+        let mut sum = y[i];
+        for k in (i + 1)..n {
+            sum -= l[[k, i]] * x[k];
+        }
+        let xi = sum / l[[i, i]];
+        if !xi.is_finite() {
+            return Err(MlError::Singular {
+                context: "backward substitution overflowed; matrix is numerically singular"
+                    .to_string(),
+            });
+        }
+        x[i] = xi;
+    }
+
+    let shift = eb - e;
+    let scaled = x.mapv(|v| scale_pow2(v, shift));
+    if scaled.iter().any(|v| !v.is_finite()) {
+        return Err(MlError::Singular {
+            context: "solution is not representable as a finite f64".to_string(),
+        });
+    }
+    if x
+        .iter()
+        .zip(scaled.iter())
+        .any(|(before, after)| *before != 0.0 && *after == 0.0)
+    {
+        return Err(MlError::Singular {
+            context: "solution component underflowed to zero and is not representable at f64 precision"
+                .to_string(),
+        });
+    }
+
+    Ok(scaled)
+}
