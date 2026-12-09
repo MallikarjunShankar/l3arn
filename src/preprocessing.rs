@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use ndarray::{Array1, Array2};
 
 use crate::error::{MlError, Result};
@@ -412,5 +414,101 @@ impl Transformer for SimpleImputer {
             }
         }
         Ok(out)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LabelEncoder {
+    classes: Option<Vec<String>>,
+}
+
+impl LabelEncoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn classes(&self) -> Option<&[String]> {
+        self.classes.as_deref()
+    }
+
+    pub fn fit(&mut self, y: &Array1<String>) -> Result<()> {
+        if y.is_empty() {
+            return Err(MlError::EmptyInput {
+                context: "label array is empty".to_string(),
+            });
+        }
+
+        let mut classes: Vec<String> = y.iter().cloned().collect();
+        classes.sort();
+        classes.dedup();
+
+        self.classes = Some(classes);
+        Ok(())
+    }
+
+    pub fn transform(&self, y: &Array1<String>) -> Result<Array1<usize>> {
+        let classes = self.classes.as_ref().ok_or(MlError::NotFitted {
+            estimator: "LabelEncoder",
+        })?;
+        if y.is_empty() {
+            return Err(MlError::EmptyInput {
+                context: "label array is empty".to_string(),
+            });
+        }
+
+        let lookup: HashMap<&str, usize> = classes
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.as_str(), i))
+            .collect();
+
+        let mut out = Vec::with_capacity(y.len());
+        for label in y.iter() {
+            match lookup.get(label.as_str()) {
+                Some(&i) => out.push(i),
+                None => {
+                    return Err(MlError::InvalidParameter {
+                        name: "y",
+                        reason: format!("unknown label `{label}`"),
+                    });
+                }
+            }
+        }
+
+        Ok(Array1::from_vec(out))
+    }
+
+    pub fn fit_transform(&mut self, y: &Array1<String>) -> Result<Array1<usize>> {
+        self.fit(y)?;
+        self.transform(y)
+    }
+
+    pub fn inverse_transform(&self, y: &Array1<usize>) -> Result<Array1<String>> {
+        let classes = self.classes.as_ref().ok_or(MlError::NotFitted {
+            estimator: "LabelEncoder",
+        })?;
+        if y.is_empty() {
+            return Err(MlError::EmptyInput {
+                context: "label array is empty".to_string(),
+            });
+        }
+
+        let mut out = Vec::with_capacity(y.len());
+        for &i in y.iter() {
+            match classes.get(i) {
+                Some(c) => out.push(c.clone()),
+                None => {
+                    return Err(MlError::InvalidParameter {
+                        name: "y",
+                        reason: format!(
+                            "label {i} is out of range for {} classes",
+                            classes.len()
+                        ),
+                    });
+                }
+            }
+        }
+
+        Ok(Array1::from_vec(out))
     }
 }
