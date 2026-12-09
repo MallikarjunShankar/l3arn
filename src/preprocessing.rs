@@ -239,3 +239,178 @@ impl Transformer for MinMaxScaler {
         Ok(out)
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImputeStrategy {
+    #[default]
+    Mean,
+    Median,
+    MostFrequent,
+    Constant,
+}
+
+fn validate_impute_input(x: &Array2<f64>, n_features: Option<usize>) -> Result<()> {
+    if x.nrows() == 0 || x.ncols() == 0 {
+        return Err(MlError::EmptyInput {
+            context: "input matrix has no rows or no columns".to_string(),
+        });
+    }
+    if let Some(n) = n_features {
+        if x.ncols() != n {
+            return Err(MlError::ShapeMismatch {
+                expected: format!("{n} features"),
+                actual: format!("{} features", x.ncols()),
+            });
+        }
+    }
+    if x.iter().any(|v| v.is_infinite()) {
+        return Err(MlError::NonFiniteValue {
+            context: "input matrix contains infinity".to_string(),
+        });
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct SimpleImputer {
+    strategy: ImputeStrategy,
+    fill_value: f64,
+    statistics: Option<Array1<f64>>,
+}
+
+impl Default for SimpleImputer {
+    fn default() -> Self {
+        Self {
+            strategy: ImputeStrategy::Mean,
+            fill_value: 0.0,
+            statistics: None,
+        }
+    }
+}
+
+impl SimpleImputer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_strategy(mut self, strategy: ImputeStrategy) -> Self {
+        self.strategy = strategy;
+        self
+    }
+
+    pub fn with_fill_value(mut self, fill_value: f64) -> Self {
+        self.fill_value = fill_value;
+        self
+    }
+
+    pub fn statistics(&self) -> Option<&Array1<f64>> {
+        self.statistics.as_ref()
+    }
+}
+
+impl Transformer for SimpleImputer {
+    fn fit(&mut self, x: &Array2<f64>) -> Result<()> {
+        validate_impute_input(x, None)?;
+
+        if self.strategy == ImputeStrategy::Constant && !self.fill_value.is_finite() {
+            return Err(MlError::InvalidParameter {
+                name: "fill_value",
+                reason: format!("must be finite, got {}", self.fill_value),
+            });
+        }
+
+        let n_features = x.ncols();
+        let mut stats = Array1::<f64>::zeros(n_features);
+
+        for j in 0..n_features {
+            let mut values: Vec<f64> = x.column(j).iter().copied().filter(|v| !v.is_nan()).collect();
+            if values.is_empty() {
+                return Err(MlError::EmptyInput {
+                    context: format!("feature {j} contains only missing values"),
+                });
+            }
+
+            let stat = match self.strategy {
+                ImputeStrategy::Mean => {
+                    let max_abs = values.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+                    if max_abs == 0.0 {
+                        0.0
+                    } else {
+                        let mut m = 0.0_f64;
+                        for (i, v) in values.iter().enumerate() {
+                            m += (v / max_abs - m) / (i as f64 + 1.0);
+                        }
+                        m * max_abs
+                    }
+                }
+                ImputeStrategy::Median => {
+                    values.sort_by(|a, b| a.total_cmp(b));
+                    let len = values.len();
+                    if len % 2 == 1 {
+                        values[len / 2]
+                    } else {
+                        let lo = values[len / 2 - 1];
+                        let hi = values[len / 2];
+                        if lo == hi {
+                            lo
+                        } else if (lo < 0.0) == (hi < 0.0) {
+                            lo + (hi - lo) / 2.0
+                        } else {
+                            lo / 2.0 + hi / 2.0
+                        }
+                    }
+                }
+                ImputeStrategy::MostFrequent => {
+                    values.sort_by(|a, b| a.total_cmp(b));
+                    let mut best = values[0];
+                    let mut best_count = 0usize;
+                    let mut i = 0;
+                    while i < values.len() {
+                        let mut k = i;
+                        while k < values.len() && values[k] == values[i] {
+                            k += 1;
+                        }
+                        let count = k - i;
+                        if count > best_count {
+                            best_count = count;
+                            best = values[i];
+                        }
+                        i = k;
+                    }
+                    best
+                }
+                ImputeStrategy::Constant => self.fill_value,
+            };
+
+            if !stat.is_finite() {
+                return Err(MlError::NonFiniteValue {
+                    context: format!("imputation statistic of feature {j} is not finite"),
+                });
+            }
+            stats[j] = stat;
+        }
+
+        self.statistics = Some(stats);
+        Ok(())
+    }
+
+    fn transform(&self, x: &Array2<f64>) -> Result<Array2<f64>> {
+        let stats = match &self.statistics {
+            Some(s) => s,
+            None => {
+                return Err(MlError::NotFitted {
+                    estimator: "SimpleImputer",
+                });
+            }
+        };
+        validate_impute_input(x, Some(stats.len()))?;
+
+        let mut out = x.clone();
+        for ((_, j), v) in out.indexed_iter_mut() {
+            if v.is_nan() {
+                *v = stats[j];
+            }
+        }
+        Ok(out)
+    }
+}
