@@ -1,7 +1,10 @@
 use std::path::Path;
 use std::str::FromStr;
 
-use ndarray::{Array1, Array2};
+use ndarray::{Array1, Array2, Axis};
+use rand::SeedableRng;
+use rand::seq::SliceRandom;
+use rand_chacha::ChaCha8Rng;
 
 use crate::error::{MlError, Result};
 
@@ -46,6 +49,91 @@ impl<T> Dataset<T> {
 
     pub fn n_features(&self) -> usize {
         self.x.ncols()
+    }
+
+    pub fn into_parts(self) -> (Array2<f64>, Array1<T>) {
+        (self.x, self.y)
+    }
+}
+
+impl<T: Clone> Dataset<T> {
+    pub fn train_test_split(
+        &self,
+        test_size: f64,
+        shuffle: bool,
+        seed: Option<u64>,
+    ) -> Result<(Self, Self)> {
+        if !(test_size.is_finite() && test_size > 0.0 && test_size < 1.0) {
+            return Err(MlError::InvalidParameter {
+                name: "test_size",
+                reason: format!("must be a fraction strictly between 0 and 1, got {test_size}"),
+            });
+        }
+
+        let n = self.n_samples();
+        if n < 2 {
+            return Err(MlError::InvalidParameter {
+                name: "test_size",
+                reason: format!(
+                    "dataset has {n} sample(s); at least 2 are needed to form train and test sets"
+                ),
+            });
+        }
+
+        let n_test = ((n as f64 * test_size).ceil() as usize).clamp(1, n - 1);
+        let n_train = n - n_test;
+
+        let mut indices: Vec<usize> = (0..n).collect();
+        if shuffle {
+            let mut rng = match seed {
+                Some(s) => ChaCha8Rng::seed_from_u64(s),
+                None => ChaCha8Rng::from_os_rng(),
+            };
+            indices.shuffle(&mut rng);
+        }
+
+        let (train_idx, test_idx) = indices.split_at(n_train);
+
+        let train = Self::new(
+            self.x.select(Axis(0), train_idx),
+            self.y.select(Axis(0), train_idx),
+        )?;
+        let test = Self::new(
+            self.x.select(Axis(0), test_idx),
+            self.y.select(Axis(0), test_idx),
+        )?;
+
+        Ok((train, test))
+    }
+
+    pub fn select_features(&self, indices: &[usize]) -> Result<Self> {
+        if indices.is_empty() {
+            return Err(MlError::EmptyInput {
+                context: "feature selection is empty".to_string(),
+            });
+        }
+
+        let n_features = self.n_features();
+        let mut seen = vec![false; n_features];
+        for &i in indices {
+            if i >= n_features {
+                return Err(MlError::InvalidParameter {
+                    name: "indices",
+                    reason: format!(
+                        "feature index {i} is out of range for {n_features} features"
+                    ),
+                });
+            }
+            if seen[i] {
+                return Err(MlError::InvalidParameter {
+                    name: "indices",
+                    reason: format!("feature index {i} appears more than once"),
+                });
+            }
+            seen[i] = true;
+        }
+
+        Self::new(self.x.select(Axis(1), indices), self.y.clone())
     }
 }
 
