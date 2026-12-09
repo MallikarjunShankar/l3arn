@@ -512,3 +512,165 @@ impl LabelEncoder {
         Ok(Array1::from_vec(out))
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnknownCategoryHandling {
+    #[default]
+    Error,
+    Ignore,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OneHotEncoder {
+    handle_unknown: UnknownCategoryHandling,
+    categories: Option<Vec<Vec<String>>>,
+}
+
+impl OneHotEncoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_handle_unknown(mut self, handle_unknown: UnknownCategoryHandling) -> Self {
+        self.handle_unknown = handle_unknown;
+        self
+    }
+
+    pub fn categories(&self) -> Option<&[Vec<String>]> {
+        self.categories.as_deref()
+    }
+
+    pub fn fit(&mut self, x: &Array2<String>) -> Result<()> {
+        if x.nrows() == 0 || x.ncols() == 0 {
+            return Err(MlError::EmptyInput {
+                context: "input matrix has no rows or no columns".to_string(),
+            });
+        }
+
+        let mut categories = Vec::with_capacity(x.ncols());
+        for j in 0..x.ncols() {
+            let mut cats: Vec<String> = x.column(j).iter().cloned().collect();
+            cats.sort();
+            cats.dedup();
+            categories.push(cats);
+        }
+
+        self.categories = Some(categories);
+        Ok(())
+    }
+
+    pub fn transform(&self, x: &Array2<String>) -> Result<Array2<f64>> {
+        let categories = self.categories.as_ref().ok_or(MlError::NotFitted {
+            estimator: "OneHotEncoder",
+        })?;
+        if x.nrows() == 0 || x.ncols() == 0 {
+            return Err(MlError::EmptyInput {
+                context: "input matrix has no rows or no columns".to_string(),
+            });
+        }
+        if x.ncols() != categories.len() {
+            return Err(MlError::ShapeMismatch {
+                expected: format!("{} input columns", categories.len()),
+                actual: format!("{} input columns", x.ncols()),
+            });
+        }
+
+        let mut offsets = Vec::with_capacity(categories.len());
+        let mut total = 0usize;
+        for cats in categories {
+            offsets.push(total);
+            total += cats.len();
+        }
+
+        let mut out = Array2::<f64>::zeros((x.nrows(), total));
+        for ((i, j), value) in x.indexed_iter() {
+            let cats = &categories[j];
+            match cats.binary_search_by(|c| c.as_str().cmp(value.as_str())) {
+                Ok(idx) => out[[i, offsets[j] + idx]] = 1.0,
+                Err(_) => {
+                    if self.handle_unknown == UnknownCategoryHandling::Error {
+                        return Err(MlError::InvalidParameter {
+                            name: "x",
+                            reason: format!(
+                                "unknown category `{value}` in column {j} on row {i}"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    pub fn fit_transform(&mut self, x: &Array2<String>) -> Result<Array2<f64>> {
+        self.fit(x)?;
+        self.transform(x)
+    }
+
+    pub fn inverse_transform(&self, x: &Array2<f64>) -> Result<Array2<String>> {
+        let categories = self.categories.as_ref().ok_or(MlError::NotFitted {
+            estimator: "OneHotEncoder",
+        })?;
+        if x.nrows() == 0 || x.ncols() == 0 {
+            return Err(MlError::EmptyInput {
+                context: "input matrix has no rows or no columns".to_string(),
+            });
+        }
+
+        let total: usize = categories.iter().map(|c| c.len()).sum();
+        if x.ncols() != total {
+            return Err(MlError::ShapeMismatch {
+                expected: format!("{total} encoded features"),
+                actual: format!("{} encoded features", x.ncols()),
+            });
+        }
+
+        let n_rows = x.nrows();
+        let n_cols = categories.len();
+        let mut out: Vec<String> = Vec::with_capacity(n_rows * n_cols);
+
+        for i in 0..n_rows {
+            let mut offset = 0usize;
+            for (j, cats) in categories.iter().enumerate() {
+                let mut active: Option<usize> = None;
+                for k in 0..cats.len() {
+                    let v = x[[i, offset + k]];
+                    if v == 1.0 {
+                        if active.is_some() {
+                            return Err(MlError::InvalidParameter {
+                                name: "x",
+                                reason: format!(
+                                    "multiple active values for column {j} on row {i}"
+                                ),
+                            });
+                        }
+                        active = Some(k);
+                    } else if v != 0.0 {
+                        return Err(MlError::InvalidParameter {
+                            name: "x",
+                            reason: format!(
+                                "invalid value {v} for column {j} on row {i}; expected 0 or 1"
+                            ),
+                        });
+                    }
+                }
+                match active {
+                    Some(k) => out.push(cats[k].clone()),
+                    None => {
+                        return Err(MlError::InvalidParameter {
+                            name: "x",
+                            reason: format!("no active value for column {j} on row {i}"),
+                        });
+                    }
+                }
+                offset += cats.len();
+            }
+        }
+
+        Array2::from_shape_vec((n_rows, n_cols), out).map_err(|e| MlError::ShapeMismatch {
+            expected: format!("{n_rows}x{n_cols} matrix"),
+            actual: e.to_string(),
+        })
+    }
+}
