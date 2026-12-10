@@ -552,3 +552,249 @@ impl Predictor for KNNClassifier {
         Ok(Array1::from_vec(out))
     }
 }
+
+fn mean_and_variance(values: &[f64]) -> (f64, f64) {
+    let max_abs = values.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+    if max_abs == 0.0 {
+        return (0.0, 0.0);
+    }
+    let n = values.len() as f64;
+    let mut m = 0.0_f64;
+    for (i, v) in values.iter().enumerate() {
+        m += (v / max_abs - m) / (i as f64 + 1.0);
+    }
+    let mut sum_sq = 0.0_f64;
+    for v in values {
+        let d = v / max_abs - m;
+        sum_sq += d * d;
+    }
+    let var_norm = sum_sq / n;
+    (m * max_abs, var_norm * max_abs * max_abs)
+}
+
+#[derive(Debug, Clone)]
+pub struct GaussianNB {
+    var_smoothing: f64,
+    classes: Option<Vec<usize>>,
+    means: Option<Array2<f64>>,
+    variances: Option<Array2<f64>>,
+    priors: Option<Array1<f64>>,
+}
+
+impl Default for GaussianNB {
+    fn default() -> Self {
+        Self {
+            var_smoothing: 1e-9,
+            classes: None,
+            means: None,
+            variances: None,
+            priors: None,
+        }
+    }
+}
+
+impl GaussianNB {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_var_smoothing(mut self, var_smoothing: f64) -> Self {
+        self.var_smoothing = var_smoothing;
+        self
+    }
+
+    pub fn classes(&self) -> Option<&[usize]> {
+        self.classes.as_deref()
+    }
+
+    pub fn means(&self) -> Option<&Array2<f64>> {
+        self.means.as_ref()
+    }
+
+    pub fn variances(&self) -> Option<&Array2<f64>> {
+        self.variances.as_ref()
+    }
+
+    pub fn priors(&self) -> Option<&Array1<f64>> {
+        self.priors.as_ref()
+    }
+}
+
+impl Estimator for GaussianNB {
+    type Target = usize;
+
+    fn fit(&mut self, x: &Array2<f64>, y: &Array1<usize>) -> Result<()> {
+        if !self.var_smoothing.is_finite() || self.var_smoothing < 0.0 {
+            return Err(MlError::InvalidParameter {
+                name: "var_smoothing",
+                reason: format!(
+                    "must be finite and non-negative, got {}",
+                    self.var_smoothing
+                ),
+            });
+        }
+        if x.nrows() == 0 || x.ncols() == 0 {
+            return Err(MlError::EmptyInput {
+                context: "training matrix has no rows or no columns".to_string(),
+            });
+        }
+        if y.is_empty() {
+            return Err(MlError::EmptyInput {
+                context: "target array is empty".to_string(),
+            });
+        }
+        if x.nrows() != y.len() {
+            return Err(MlError::ShapeMismatch {
+                expected: format!("{} target values (one per sample)", x.nrows()),
+                actual: format!("{} target values", y.len()),
+            });
+        }
+        if !all_finite_2d(x) {
+            return Err(MlError::NonFiniteValue {
+                context: "training features".to_string(),
+            });
+        }
+
+        let mut classes: Vec<usize> = y.iter().copied().collect();
+        classes.sort_unstable();
+        classes.dedup();
+        if classes.len() < 2 {
+            return Err(MlError::InvalidParameter {
+                name: "y",
+                reason: "at least two distinct classes are required".to_string(),
+            });
+        }
+
+        let n = x.nrows();
+        let d = x.ncols();
+        let k = classes.len();
+
+        let mut members: Vec<Vec<usize>> = vec![Vec::new(); k];
+        for (i, label) in y.iter().enumerate() {
+            if let Ok(c) = classes.binary_search(label) {
+                members[c].push(i);
+            }
+        }
+
+        let mut means = Array2::<f64>::zeros((k, d));
+        let mut variances = Array2::<f64>::zeros((k, d));
+        let mut priors = Array1::<f64>::zeros(k);
+
+        for c in 0..k {
+            priors[c] = members[c].len() as f64 / n as f64;
+            for j in 0..d {
+                let values: Vec<f64> = members[c].iter().map(|&i| x[[i, j]]).collect();
+                let (m, v) = mean_and_variance(&values);
+                if !m.is_finite() || !v.is_finite() {
+                    return Err(MlError::NonFiniteValue {
+                        context: format!(
+                            "statistics of feature {j} for class index {c} overflowed"
+                        ),
+                    });
+                }
+                means[[c, j]] = m;
+                variances[[c, j]] = v;
+            }
+        }
+
+        let mut max_global_var = 0.0_f64;
+        for j in 0..d {
+            let column: Vec<f64> = x.column(j).iter().copied().collect();
+            let (m, v) = mean_and_variance(&column);
+            if !m.is_finite() || !v.is_finite() {
+                return Err(MlError::NonFiniteValue {
+                    context: format!("global statistics of feature {j} overflowed"),
+                });
+            }
+            max_global_var = max_global_var.max(v);
+        }
+
+        let epsilon = self.var_smoothing * max_global_var;
+        if !epsilon.is_finite() {
+            return Err(MlError::NonFiniteValue {
+                context: "variance smoothing term overflowed".to_string(),
+            });
+        }
+        variances.mapv_inplace(|v| v + epsilon);
+
+        if variances.iter().any(|v| !v.is_finite()) {
+            return Err(MlError::NonFiniteValue {
+                context: "smoothed variances overflowed".to_string(),
+            });
+        }
+        if variances.iter().any(|v| *v <= 0.0) {
+            return Err(MlError::Singular {
+                context: "a feature variance is zero after smoothing; likelihood is undefined"
+                    .to_string(),
+            });
+        }
+
+        self.classes = Some(classes);
+        self.means = Some(means);
+        self.variances = Some(variances);
+        self.priors = Some(priors);
+        Ok(())
+    }
+}
+
+impl Predictor for GaussianNB {
+    type Output = usize;
+
+    fn predict(&self, x: &Array2<f64>) -> Result<Array1<usize>> {
+        let (classes, means, variances, priors) =
+            match (&self.classes, &self.means, &self.variances, &self.priors) {
+                (Some(c), Some(m), Some(v), Some(p)) => (c, m, v, p),
+                _ => {
+                    return Err(MlError::NotFitted {
+                        estimator: "GaussianNB",
+                    });
+                }
+            };
+
+        if x.nrows() == 0 || x.ncols() == 0 {
+            return Err(MlError::EmptyInput {
+                context: "prediction matrix has no rows or no columns".to_string(),
+            });
+        }
+        if x.ncols() != means.ncols() {
+            return Err(MlError::ShapeMismatch {
+                expected: format!("{} features", means.ncols()),
+                actual: format!("{} features", x.ncols()),
+            });
+        }
+        if !all_finite_2d(x) {
+            return Err(MlError::NonFiniteValue {
+                context: "prediction features".to_string(),
+            });
+        }
+
+        let ln_two_pi = (2.0 * std::f64::consts::PI).ln();
+        let k = classes.len();
+        let mut out = Vec::with_capacity(x.nrows());
+
+        for row in x.rows() {
+            let mut best = 0usize;
+            let mut best_ll = f64::NEG_INFINITY;
+            for c in 0..k {
+                let mut ll = priors[c].ln();
+                for (j, &value) in row.iter().enumerate() {
+                    let var = variances[[c, j]];
+                    let z = (value - means[[c, j]]) / var.sqrt();
+                    ll -= 0.5 * (ln_two_pi + var.ln() + z * z);
+                }
+                if !ll.is_finite() {
+                    return Err(MlError::NonFiniteValue {
+                        context: "log probability became non-finite".to_string(),
+                    });
+                }
+                if ll > best_ll {
+                    best_ll = ll;
+                    best = c;
+                }
+            }
+            out.push(classes[best]);
+        }
+
+        Ok(Array1::from_vec(out))
+    }
+}
