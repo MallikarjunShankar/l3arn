@@ -798,3 +798,231 @@ impl Predictor for GaussianNB {
         Ok(Array1::from_vec(out))
     }
 }
+
+#[derive(Debug, Clone)]
+pub struct MultinomialNB {
+    alpha: f64,
+    classes: Option<Vec<usize>>,
+    feature_log_prob: Option<Array2<f64>>,
+    priors: Option<Array1<f64>>,
+}
+
+impl Default for MultinomialNB {
+    fn default() -> Self {
+        Self {
+            alpha: 1.0,
+            classes: None,
+            feature_log_prob: None,
+            priors: None,
+        }
+    }
+}
+
+impl MultinomialNB {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_alpha(mut self, alpha: f64) -> Self {
+        self.alpha = alpha;
+        self
+    }
+
+    pub fn classes(&self) -> Option<&[usize]> {
+        self.classes.as_deref()
+    }
+
+    pub fn feature_log_prob(&self) -> Option<&Array2<f64>> {
+        self.feature_log_prob.as_ref()
+    }
+
+    pub fn priors(&self) -> Option<&Array1<f64>> {
+        self.priors.as_ref()
+    }
+}
+
+fn validate_counts(x: &Array2<f64>, what: &str) -> Result<()> {
+    if !all_finite_2d(x) {
+        return Err(MlError::NonFiniteValue {
+            context: what.to_string(),
+        });
+    }
+    if x.iter().any(|v| *v < 0.0) {
+        return Err(MlError::InvalidParameter {
+            name: "x",
+            reason: format!("{what} must be non-negative"),
+        });
+    }
+    Ok(())
+}
+
+impl Estimator for MultinomialNB {
+    type Target = usize;
+
+    fn fit(&mut self, x: &Array2<f64>, y: &Array1<usize>) -> Result<()> {
+        if !self.alpha.is_finite() || self.alpha < 0.0 {
+            return Err(MlError::InvalidParameter {
+                name: "alpha",
+                reason: format!("must be finite and non-negative, got {}", self.alpha),
+            });
+        }
+        if x.nrows() == 0 || x.ncols() == 0 {
+            return Err(MlError::EmptyInput {
+                context: "training matrix has no rows or no columns".to_string(),
+            });
+        }
+        if y.is_empty() {
+            return Err(MlError::EmptyInput {
+                context: "target array is empty".to_string(),
+            });
+        }
+        if x.nrows() != y.len() {
+            return Err(MlError::ShapeMismatch {
+                expected: format!("{} target values (one per sample)", x.nrows()),
+                actual: format!("{} target values", y.len()),
+            });
+        }
+        validate_counts(x, "training features")?;
+
+        let mut classes: Vec<usize> = y.iter().copied().collect();
+        classes.sort_unstable();
+        classes.dedup();
+        if classes.len() < 2 {
+            return Err(MlError::InvalidParameter {
+                name: "y",
+                reason: "at least two distinct classes are required".to_string(),
+            });
+        }
+
+        let n = x.nrows();
+        let d = x.ncols();
+        let k = classes.len();
+
+        let mut counts = Array2::<f64>::zeros((k, d));
+        let mut class_counts = vec![0usize; k];
+        for (i, label) in y.iter().enumerate() {
+            if let Ok(c) = classes.binary_search(label) {
+                class_counts[c] += 1;
+                for j in 0..d {
+                    counts[[c, j]] += x[[i, j]];
+                }
+            }
+        }
+        if !all_finite_2d(&counts) {
+            return Err(MlError::NonFiniteValue {
+                context: "feature counts overflowed".to_string(),
+            });
+        }
+
+        let mut priors = Array1::<f64>::zeros(k);
+        let mut log_prob = Array2::<f64>::zeros((k, d));
+        for c in 0..k {
+            priors[c] = class_counts[c] as f64 / n as f64;
+            let total: f64 = counts.row(c).sum();
+            let denom = total + self.alpha * d as f64;
+            if !total.is_finite() || !denom.is_finite() {
+                return Err(MlError::NonFiniteValue {
+                    context: format!("smoothed total for class index {c} overflowed"),
+                });
+            }
+            if denom == 0.0 {
+                return Err(MlError::InvalidParameter {
+                    name: "alpha",
+                    reason: format!(
+                        "class index {c} has zero total feature count and alpha is 0; conditional probabilities are undefined"
+                    ),
+                });
+            }
+            let log_denom = denom.ln();
+            for j in 0..d {
+                let numer = counts[[c, j]] + self.alpha;
+                if !numer.is_finite() {
+                    return Err(MlError::NonFiniteValue {
+                        context: format!("smoothed count of feature {j} overflowed"),
+                    });
+                }
+                log_prob[[c, j]] = if numer == 0.0 {
+                    f64::NEG_INFINITY
+                } else {
+                    numer.ln() - log_denom
+                };
+            }
+        }
+
+        if log_prob.iter().any(|v| v.is_nan() || *v == f64::INFINITY) {
+            return Err(MlError::NonFiniteValue {
+                context: "feature log probabilities are invalid".to_string(),
+            });
+        }
+
+        self.classes = Some(classes);
+        self.feature_log_prob = Some(log_prob);
+        self.priors = Some(priors);
+        Ok(())
+    }
+}
+
+impl Predictor for MultinomialNB {
+    type Output = usize;
+
+    fn predict(&self, x: &Array2<f64>) -> Result<Array1<usize>> {
+        let (classes, log_prob, priors) =
+            match (&self.classes, &self.feature_log_prob, &self.priors) {
+                (Some(c), Some(l), Some(p)) => (c, l, p),
+                _ => {
+                    return Err(MlError::NotFitted {
+                        estimator: "MultinomialNB",
+                    });
+                }
+            };
+
+        if x.nrows() == 0 || x.ncols() == 0 {
+            return Err(MlError::EmptyInput {
+                context: "prediction matrix has no rows or no columns".to_string(),
+            });
+        }
+        if x.ncols() != log_prob.ncols() {
+            return Err(MlError::ShapeMismatch {
+                expected: format!("{} features", log_prob.ncols()),
+                actual: format!("{} features", x.ncols()),
+            });
+        }
+        validate_counts(x, "prediction features")?;
+
+        let k = classes.len();
+        let mut out = Vec::with_capacity(x.nrows());
+
+        for row in x.rows() {
+            let mut best: Option<usize> = None;
+            let mut best_ll = f64::NEG_INFINITY;
+            for c in 0..k {
+                let mut ll = priors[c].ln();
+                for (j, &value) in row.iter().enumerate() {
+                    if value == 0.0 {
+                        continue;
+                    }
+                    ll += value * log_prob[[c, j]];
+                }
+                if ll.is_nan() || ll == f64::INFINITY {
+                    return Err(MlError::NonFiniteValue {
+                        context: "log probability became invalid".to_string(),
+                    });
+                }
+                if ll > best_ll || (best.is_none() && ll.is_finite()) {
+                    best_ll = ll;
+                    best = Some(c);
+                }
+            }
+            match best {
+                Some(c) => out.push(classes[c]),
+                None => {
+                    return Err(MlError::Singular {
+                        context: "sample has zero likelihood under every class".to_string(),
+                    });
+                }
+            }
+        }
+
+        Ok(Array1::from_vec(out))
+    }
+}
