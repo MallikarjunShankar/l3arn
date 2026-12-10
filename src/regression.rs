@@ -1,9 +1,82 @@
 use ndarray::{s, Array1, Array2};
 
 use crate::error::{MlError, Result};
-use crate::math::solve_qr;
+use crate::math::{solve_cholesky, solve_qr};
 use crate::preprocessing::PolynomialFeatures;
 use crate::traits::{Estimator, Predictor, Transformer};
+
+fn stable_mean<'a>(values: impl Iterator<Item = &'a f64> + Clone) -> f64 {
+    let max_abs = values.clone().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+    if max_abs == 0.0 {
+        return 0.0;
+    }
+    let mut m = 0.0_f64;
+    for (i, v) in values.enumerate() {
+        m += (v / max_abs - m) / (i as f64 + 1.0);
+    }
+    m * max_abs
+}
+
+fn validate_training(x: &Array2<f64>, y: &Array1<f64>) -> Result<()> {
+    if x.nrows() == 0 || x.ncols() == 0 {
+        return Err(MlError::EmptyInput {
+            context: "training matrix has no rows or no columns".to_string(),
+        });
+    }
+    if y.is_empty() {
+        return Err(MlError::EmptyInput {
+            context: "target array is empty".to_string(),
+        });
+    }
+    if x.nrows() != y.len() {
+        return Err(MlError::ShapeMismatch {
+            expected: format!("{} target values (one per sample)", x.nrows()),
+            actual: format!("{} target values", y.len()),
+        });
+    }
+    if x.iter().any(|v| !v.is_finite()) {
+        return Err(MlError::NonFiniteValue {
+            context: "training features".to_string(),
+        });
+    }
+    if y.iter().any(|v| !v.is_finite()) {
+        return Err(MlError::NonFiniteValue {
+            context: "training targets".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn linear_predict(
+    x: &Array2<f64>,
+    coefficients: &Array1<f64>,
+    intercept: f64,
+) -> Result<Array1<f64>> {
+    if x.nrows() == 0 || x.ncols() == 0 {
+        return Err(MlError::EmptyInput {
+            context: "prediction matrix has no rows or no columns".to_string(),
+        });
+    }
+    if x.ncols() != coefficients.len() {
+        return Err(MlError::ShapeMismatch {
+            expected: format!("{} features", coefficients.len()),
+            actual: format!("{} features", x.ncols()),
+        });
+    }
+    if x.iter().any(|v| !v.is_finite()) {
+        return Err(MlError::NonFiniteValue {
+            context: "prediction features".to_string(),
+        });
+    }
+
+    let predictions = x.dot(coefficients) + intercept;
+    if predictions.iter().any(|v| !v.is_finite()) {
+        return Err(MlError::NonFiniteValue {
+            context: "predictions overflowed".to_string(),
+        });
+    }
+    Ok(predictions)
+}
 
 #[derive(Debug, Clone)]
 pub struct LinearRegression {
@@ -45,32 +118,7 @@ impl Estimator for LinearRegression {
     type Target = f64;
 
     fn fit(&mut self, x: &Array2<f64>, y: &Array1<f64>) -> Result<()> {
-        if x.nrows() == 0 || x.ncols() == 0 {
-            return Err(MlError::EmptyInput {
-                context: "training matrix has no rows or no columns".to_string(),
-            });
-        }
-        if y.is_empty() {
-            return Err(MlError::EmptyInput {
-                context: "target array is empty".to_string(),
-            });
-        }
-        if x.nrows() != y.len() {
-            return Err(MlError::ShapeMismatch {
-                expected: format!("{} target values (one per sample)", x.nrows()),
-                actual: format!("{} target values", y.len()),
-            });
-        }
-        if x.iter().any(|v| !v.is_finite()) {
-            return Err(MlError::NonFiniteValue {
-                context: "training features".to_string(),
-            });
-        }
-        if y.iter().any(|v| !v.is_finite()) {
-            return Err(MlError::NonFiniteValue {
-                context: "training targets".to_string(),
-            });
-        }
+        validate_training(x, y)?;
 
         let n_features = x.ncols();
 
@@ -105,30 +153,7 @@ impl Predictor for LinearRegression {
             }
         };
 
-        if x.nrows() == 0 || x.ncols() == 0 {
-            return Err(MlError::EmptyInput {
-                context: "prediction matrix has no rows or no columns".to_string(),
-            });
-        }
-        if x.ncols() != coefficients.len() {
-            return Err(MlError::ShapeMismatch {
-                expected: format!("{} features", coefficients.len()),
-                actual: format!("{} features", x.ncols()),
-            });
-        }
-        if x.iter().any(|v| !v.is_finite()) {
-            return Err(MlError::NonFiniteValue {
-                context: "prediction features".to_string(),
-            });
-        }
-
-        let predictions = x.dot(coefficients) + intercept;
-        if predictions.iter().any(|v| !v.is_finite()) {
-            return Err(MlError::NonFiniteValue {
-                context: "predictions overflowed".to_string(),
-            });
-        }
-        Ok(predictions)
+        linear_predict(x, coefficients, intercept)
     }
 }
 
@@ -236,5 +261,144 @@ impl Predictor for PolynomialRegression {
 
         let expanded = transformer.transform(x)?;
         model.predict(&expanded)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RidgeRegression {
+    alpha: f64,
+    fit_intercept: bool,
+    coefficients: Option<Array1<f64>>,
+    intercept: Option<f64>,
+}
+
+impl Default for RidgeRegression {
+    fn default() -> Self {
+        Self {
+            alpha: 1.0,
+            fit_intercept: true,
+            coefficients: None,
+            intercept: None,
+        }
+    }
+}
+
+impl RidgeRegression {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_alpha(mut self, alpha: f64) -> Self {
+        self.alpha = alpha;
+        self
+    }
+
+    pub fn with_fit_intercept(mut self, fit_intercept: bool) -> Self {
+        self.fit_intercept = fit_intercept;
+        self
+    }
+
+    pub fn coefficients(&self) -> Option<&Array1<f64>> {
+        self.coefficients.as_ref()
+    }
+
+    pub fn intercept(&self) -> Option<f64> {
+        self.intercept
+    }
+}
+
+impl Estimator for RidgeRegression {
+    type Target = f64;
+
+    fn fit(&mut self, x: &Array2<f64>, y: &Array1<f64>) -> Result<()> {
+        if !self.alpha.is_finite() || self.alpha < 0.0 {
+            return Err(MlError::InvalidParameter {
+                name: "alpha",
+                reason: format!("must be finite and non-negative, got {}", self.alpha),
+            });
+        }
+        validate_training(x, y)?;
+
+        if self.alpha == 0.0 {
+            let mut ols = LinearRegression::new().with_fit_intercept(self.fit_intercept);
+            ols.fit(x, y)?;
+            let coefficients = ols.coefficients.take();
+            let intercept = ols.intercept.take();
+            self.coefficients = coefficients;
+            self.intercept = intercept;
+            return Ok(());
+        }
+
+        let n_features = x.ncols();
+
+        let (x_mean, y_mean) = if self.fit_intercept {
+            let mut xm = Array1::<f64>::zeros(n_features);
+            for j in 0..n_features {
+                xm[j] = stable_mean(x.column(j).into_iter());
+            }
+            let ym = stable_mean(y.iter());
+            if xm.iter().any(|v| !v.is_finite()) || !ym.is_finite() {
+                return Err(MlError::NonFiniteValue {
+                    context: "feature or target means overflowed".to_string(),
+                });
+            }
+            (Some(xm), ym)
+        } else {
+            (None, 0.0)
+        };
+
+        let (xc, yc) = match &x_mean {
+            Some(xm) => (x - xm, y - y_mean),
+            None => (x.clone(), y.clone()),
+        };
+
+        let mut gram = xc.t().dot(&xc);
+        let rhs = xc.t().dot(&yc);
+        if gram.iter().any(|v| !v.is_finite()) || rhs.iter().any(|v| !v.is_finite()) {
+            return Err(MlError::NonFiniteValue {
+                context: "normal equations overflowed".to_string(),
+            });
+        }
+        for i in 0..n_features {
+            gram[[i, i]] += self.alpha;
+        }
+        if gram.iter().any(|v| !v.is_finite()) {
+            return Err(MlError::NonFiniteValue {
+                context: "regularized normal equations overflowed".to_string(),
+            });
+        }
+
+        let coefficients = solve_cholesky(&gram, &rhs)?;
+
+        let intercept = match &x_mean {
+            Some(xm) => y_mean - xm.dot(&coefficients),
+            None => 0.0,
+        };
+        if !intercept.is_finite() {
+            return Err(MlError::NonFiniteValue {
+                context: "intercept overflowed".to_string(),
+            });
+        }
+
+        self.coefficients = Some(coefficients);
+        self.intercept = Some(intercept);
+        Ok(())
+    }
+}
+
+impl Predictor for RidgeRegression {
+    type Output = f64;
+
+    fn predict(&self, x: &Array2<f64>) -> Result<Array1<f64>> {
+        let (coefficients, intercept) = match (&self.coefficients, self.intercept) {
+            (Some(c), Some(b)) => (c, b),
+            _ => {
+                return Err(MlError::NotFitted {
+                    estimator: "RidgeRegression",
+                });
+            }
+        };
+
+        linear_predict(x, coefficients, intercept)
     }
 }
