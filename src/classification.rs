@@ -1,4 +1,4 @@
-use ndarray::{Array1, Array2, Axis};
+use ndarray::{Array1, Array2};
 
 use crate::error::{MlError, Result};
 use crate::math::{log_sum_exp, softmax};
@@ -228,7 +228,7 @@ impl Estimator for LogisticRegression {
                 grad_w += &(&w * self.alpha);
             }
             let grad_b = if self.fit_intercept {
-                probs.sum_axis(Axis(0)) / n_f
+                probs.sum_axis(ndarray::Axis(0)) / n_f
             } else {
                 Array1::<f64>::zeros(k)
             };
@@ -327,6 +327,223 @@ impl Predictor for LogisticRegression {
                 if v > best_val {
                     best_val = v;
                     best = j;
+                }
+            }
+            out.push(classes[best]);
+        }
+
+        Ok(Array1::from_vec(out))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DistanceMetric {
+    #[default]
+    Euclidean,
+    Manhattan,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KnnWeights {
+    #[default]
+    Uniform,
+    Distance,
+}
+
+#[derive(Debug, Clone)]
+pub struct KNNClassifier {
+    k: usize,
+    metric: DistanceMetric,
+    weights: KnnWeights,
+    train_x: Option<Array2<f64>>,
+    train_y: Option<Array1<usize>>,
+    classes: Option<Vec<usize>>,
+}
+
+impl Default for KNNClassifier {
+    fn default() -> Self {
+        Self {
+            k: 5,
+            metric: DistanceMetric::Euclidean,
+            weights: KnnWeights::Uniform,
+            train_x: None,
+            train_y: None,
+            classes: None,
+        }
+    }
+}
+
+impl KNNClassifier {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_k(mut self, k: usize) -> Self {
+        self.k = k;
+        self
+    }
+
+    pub fn with_metric(mut self, metric: DistanceMetric) -> Self {
+        self.metric = metric;
+        self
+    }
+
+    pub fn with_weights(mut self, weights: KnnWeights) -> Self {
+        self.weights = weights;
+        self
+    }
+
+    pub fn classes(&self) -> Option<&[usize]> {
+        self.classes.as_deref()
+    }
+}
+
+fn knn_distance(metric: DistanceMetric, a: ndarray::ArrayView1<f64>, b: ndarray::ArrayView1<f64>) -> f64 {
+    match metric {
+        DistanceMetric::Euclidean => a
+            .iter()
+            .zip(b.iter())
+            .fold(0.0_f64, |acc, (p, q)| acc.hypot(p - q)),
+        DistanceMetric::Manhattan => a.iter().zip(b.iter()).map(|(p, q)| (p - q).abs()).sum(),
+    }
+}
+
+impl Estimator for KNNClassifier {
+    type Target = usize;
+
+    fn fit(&mut self, x: &Array2<f64>, y: &Array1<usize>) -> Result<()> {
+        if self.k == 0 {
+            return Err(MlError::InvalidParameter {
+                name: "k",
+                reason: "must be at least 1".to_string(),
+            });
+        }
+        if x.nrows() == 0 || x.ncols() == 0 {
+            return Err(MlError::EmptyInput {
+                context: "training matrix has no rows or no columns".to_string(),
+            });
+        }
+        if y.is_empty() {
+            return Err(MlError::EmptyInput {
+                context: "target array is empty".to_string(),
+            });
+        }
+        if x.nrows() != y.len() {
+            return Err(MlError::ShapeMismatch {
+                expected: format!("{} target values (one per sample)", x.nrows()),
+                actual: format!("{} target values", y.len()),
+            });
+        }
+        if !all_finite_2d(x) {
+            return Err(MlError::NonFiniteValue {
+                context: "training features".to_string(),
+            });
+        }
+        if self.k > x.nrows() {
+            return Err(MlError::InvalidParameter {
+                name: "k",
+                reason: format!(
+                    "must not exceed the number of training samples ({}), got {}",
+                    x.nrows(),
+                    self.k
+                ),
+            });
+        }
+
+        let mut classes: Vec<usize> = y.iter().copied().collect();
+        classes.sort_unstable();
+        classes.dedup();
+
+        self.train_x = Some(x.clone());
+        self.train_y = Some(y.clone());
+        self.classes = Some(classes);
+        Ok(())
+    }
+}
+
+impl Predictor for KNNClassifier {
+    type Output = usize;
+
+    fn predict(&self, x: &Array2<f64>) -> Result<Array1<usize>> {
+        let (train_x, train_y, classes) = match (&self.train_x, &self.train_y, &self.classes) {
+            (Some(tx), Some(ty), Some(c)) => (tx, ty, c),
+            _ => {
+                return Err(MlError::NotFitted {
+                    estimator: "KNNClassifier",
+                });
+            }
+        };
+
+        if x.nrows() == 0 || x.ncols() == 0 {
+            return Err(MlError::EmptyInput {
+                context: "prediction matrix has no rows or no columns".to_string(),
+            });
+        }
+        if x.ncols() != train_x.ncols() {
+            return Err(MlError::ShapeMismatch {
+                expected: format!("{} features", train_x.ncols()),
+                actual: format!("{} features", x.ncols()),
+            });
+        }
+        if !all_finite_2d(x) {
+            return Err(MlError::NonFiniteValue {
+                context: "prediction features".to_string(),
+            });
+        }
+
+        let n_train = train_x.nrows();
+        let k = self.k.min(n_train);
+        let mut out = Vec::with_capacity(x.nrows());
+
+        for row in x.rows() {
+            let mut dists: Vec<(f64, usize)> = Vec::with_capacity(n_train);
+            for (i, t) in train_x.rows().into_iter().enumerate() {
+                let d = knn_distance(self.metric, row, t);
+                if !d.is_finite() {
+                    return Err(MlError::NonFiniteValue {
+                        context: "distance overflowed".to_string(),
+                    });
+                }
+                dists.push((d, i));
+            }
+            dists.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            let neighbors = &dists[..k];
+
+            let mut votes = vec![0.0_f64; classes.len()];
+            match self.weights {
+                KnnWeights::Uniform => {
+                    for &(_, i) in neighbors {
+                        if let Ok(c) = classes.binary_search(&train_y[i]) {
+                            votes[c] += 1.0;
+                        }
+                    }
+                }
+                KnnWeights::Distance => {
+                    let has_zero = neighbors.iter().any(|&(d, _)| d == 0.0);
+                    let min_distance = neighbors
+                        .iter()
+                        .map(|&(d, _)| d)
+                        .filter(|&d| d > 0.0)
+                        .fold(f64::INFINITY, f64::min);
+                    for &(d, i) in neighbors {
+                        let weight = if has_zero {
+                            if d == 0.0 { 1.0 } else { 0.0 }
+                        } else {
+                            min_distance / d
+                        };
+                        if let Ok(c) = classes.binary_search(&train_y[i]) {
+                            votes[c] += weight;
+                        }
+                    }
+                }
+            }
+
+            let mut best = 0usize;
+            let mut best_votes = votes[0];
+            for (c, &v) in votes.iter().enumerate().skip(1) {
+                if v > best_votes {
+                    best_votes = v;
+                    best = c;
                 }
             }
             out.push(classes[best]);
