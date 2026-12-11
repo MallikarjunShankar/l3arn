@@ -6,6 +6,8 @@ rust-version = "1.85"
 description = "A lightweight machine learning library written in Rust"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/MallikarjunShankar/l3arn"
+documentation = "https://docs.rs/l3arn"
 
 [dependencies]
 ndarray = { version = "0.16", features = ["serde"] }
