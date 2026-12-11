@@ -1026,3 +1026,246 @@ impl Predictor for MultinomialNB {
         Ok(Array1::from_vec(out))
     }
 }
+
+#[derive(Debug, Clone)]
+pub struct BernoulliNB {
+    alpha: f64,
+    binarize: f64,
+    classes: Option<Vec<usize>>,
+    feature_log_prob: Option<Array2<f64>>,
+    feature_log_prob_neg: Option<Array2<f64>>,
+    priors: Option<Array1<f64>>,
+}
+
+impl Default for BernoulliNB {
+    fn default() -> Self {
+        Self {
+            alpha: 1.0,
+            binarize: 0.0,
+            classes: None,
+            feature_log_prob: None,
+            feature_log_prob_neg: None,
+            priors: None,
+        }
+    }
+}
+
+impl BernoulliNB {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_alpha(mut self, alpha: f64) -> Self {
+        self.alpha = alpha;
+        self
+    }
+
+    pub fn with_binarize(mut self, binarize: f64) -> Self {
+        self.binarize = binarize;
+        self
+    }
+
+    pub fn classes(&self) -> Option<&[usize]> {
+        self.classes.as_deref()
+    }
+
+    pub fn feature_log_prob(&self) -> Option<&Array2<f64>> {
+        self.feature_log_prob.as_ref()
+    }
+
+    pub fn feature_log_prob_neg(&self) -> Option<&Array2<f64>> {
+        self.feature_log_prob_neg.as_ref()
+    }
+
+    pub fn priors(&self) -> Option<&Array1<f64>> {
+        self.priors.as_ref()
+    }
+}
+
+fn smoothed_log(numer: f64, log_denom: f64) -> f64 {
+    if numer == 0.0 {
+        f64::NEG_INFINITY
+    } else {
+        numer.ln() - log_denom
+    }
+}
+
+impl Estimator for BernoulliNB {
+    type Target = usize;
+
+    fn fit(&mut self, x: &Array2<f64>, y: &Array1<usize>) -> Result<()> {
+        if !self.alpha.is_finite() || self.alpha < 0.0 {
+            return Err(MlError::InvalidParameter {
+                name: "alpha",
+                reason: format!("must be finite and non-negative, got {}", self.alpha),
+            });
+        }
+        if !self.binarize.is_finite() {
+            return Err(MlError::InvalidParameter {
+                name: "binarize",
+                reason: format!("must be finite, got {}", self.binarize),
+            });
+        }
+        if x.nrows() == 0 || x.ncols() == 0 {
+            return Err(MlError::EmptyInput {
+                context: "training matrix has no rows or no columns".to_string(),
+            });
+        }
+        if y.is_empty() {
+            return Err(MlError::EmptyInput {
+                context: "target array is empty".to_string(),
+            });
+        }
+        if x.nrows() != y.len() {
+            return Err(MlError::ShapeMismatch {
+                expected: format!("{} target values (one per sample)", x.nrows()),
+                actual: format!("{} target values", y.len()),
+            });
+        }
+        if !all_finite_2d(x) {
+            return Err(MlError::NonFiniteValue {
+                context: "training features".to_string(),
+            });
+        }
+
+        let mut classes: Vec<usize> = y.iter().copied().collect();
+        classes.sort_unstable();
+        classes.dedup();
+        if classes.len() < 2 {
+            return Err(MlError::InvalidParameter {
+                name: "y",
+                reason: "at least two distinct classes are required".to_string(),
+            });
+        }
+
+        let n = x.nrows();
+        let d = x.ncols();
+        let k = classes.len();
+
+        let mut present = Array2::<f64>::zeros((k, d));
+        let mut class_counts = vec![0usize; k];
+        for (i, label) in y.iter().enumerate() {
+            if let Ok(c) = classes.binary_search(label) {
+                class_counts[c] += 1;
+                for j in 0..d {
+                    if x[[i, j]] > self.binarize {
+                        present[[c, j]] += 1.0;
+                    }
+                }
+            }
+        }
+
+        let mut priors = Array1::<f64>::zeros(k);
+        let mut log_pos = Array2::<f64>::zeros((k, d));
+        let mut log_neg = Array2::<f64>::zeros((k, d));
+        for c in 0..k {
+            let n_c = class_counts[c] as f64;
+            priors[c] = n_c / n as f64;
+            let denom = n_c + 2.0 * self.alpha;
+            if !denom.is_finite() || denom <= 0.0 {
+                return Err(MlError::InvalidParameter {
+                    name: "alpha",
+                    reason: format!(
+                        "smoothed sample count for class index {c} is not positive; probabilities are undefined"
+                    ),
+                });
+            }
+            let log_denom = denom.ln();
+            for j in 0..d {
+                let on = present[[c, j]];
+                log_pos[[c, j]] = smoothed_log(on + self.alpha, log_denom);
+                log_neg[[c, j]] = smoothed_log(n_c - on + self.alpha, log_denom);
+            }
+        }
+
+        if log_pos
+            .iter()
+            .chain(log_neg.iter())
+            .any(|v| v.is_nan() || *v == f64::INFINITY)
+        {
+            return Err(MlError::NonFiniteValue {
+                context: "feature log probabilities are invalid".to_string(),
+            });
+        }
+
+        self.classes = Some(classes);
+        self.feature_log_prob = Some(log_pos);
+        self.feature_log_prob_neg = Some(log_neg);
+        self.priors = Some(priors);
+        Ok(())
+    }
+}
+
+impl Predictor for BernoulliNB {
+    type Output = usize;
+
+    fn predict(&self, x: &Array2<f64>) -> Result<Array1<usize>> {
+        let (classes, log_pos, log_neg, priors) = match (
+            &self.classes,
+            &self.feature_log_prob,
+            &self.feature_log_prob_neg,
+            &self.priors,
+        ) {
+            (Some(c), Some(p), Some(n), Some(pr)) => (c, p, n, pr),
+            _ => {
+                return Err(MlError::NotFitted {
+                    estimator: "BernoulliNB",
+                });
+            }
+        };
+
+        if x.nrows() == 0 || x.ncols() == 0 {
+            return Err(MlError::EmptyInput {
+                context: "prediction matrix has no rows or no columns".to_string(),
+            });
+        }
+        if x.ncols() != log_pos.ncols() {
+            return Err(MlError::ShapeMismatch {
+                expected: format!("{} features", log_pos.ncols()),
+                actual: format!("{} features", x.ncols()),
+            });
+        }
+        if !all_finite_2d(x) {
+            return Err(MlError::NonFiniteValue {
+                context: "prediction features".to_string(),
+            });
+        }
+
+        let k = classes.len();
+        let mut out = Vec::with_capacity(x.nrows());
+
+        for row in x.rows() {
+            let mut best: Option<usize> = None;
+            let mut best_ll = f64::NEG_INFINITY;
+            for c in 0..k {
+                let mut ll = priors[c].ln();
+                for (j, &value) in row.iter().enumerate() {
+                    ll += if value > self.binarize {
+                        log_pos[[c, j]]
+                    } else {
+                        log_neg[[c, j]]
+                    };
+                }
+                if ll.is_nan() || ll == f64::INFINITY {
+                    return Err(MlError::NonFiniteValue {
+                        context: "log probability became invalid".to_string(),
+                    });
+                }
+                if ll > best_ll || (best.is_none() && ll.is_finite()) {
+                    best_ll = ll;
+                    best = Some(c);
+                }
+            }
+            match best {
+                Some(c) => out.push(classes[c]),
+                None => {
+                    return Err(MlError::Singular {
+                        context: "sample has zero likelihood under every class".to_string(),
+                    });
+                }
+            }
+        }
+
+        Ok(Array1::from_vec(out))
+    }
+}
