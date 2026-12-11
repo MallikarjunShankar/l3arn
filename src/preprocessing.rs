@@ -1,3 +1,9 @@
+//! Preprocessing transformers for numeric features and string categories.
+//!
+//! Numeric transformers implement [`crate::traits::Transformer`] and operate on
+//! `Array2<f64>` values. [`LabelEncoder`] and [`OneHotEncoder`] are specialized
+//! APIs for `Array1<String>` and `Array2<String>` respectively, with their own
+//! fit, transform, inverse-transform, and fitted-state methods.
 use std::collections::HashMap;
 
 use ndarray::{Array1, Array2};
@@ -49,6 +55,11 @@ fn check_output(out: &Array2<f64>, operation: &str) -> Result<()> {
 }
 
 #[derive(Debug, Clone, Default)]
+/// Standardizes each feature to zero mean and unit variance.
+///
+/// Constant training columns retain scale `1.0`. The transformer is fitted
+/// through [`crate::traits::Transformer::fit`] and rejects mismatched,
+/// non-finite, or empty input.
 pub struct StandardScaler {
     mean: Option<Array1<f64>>,
     scale: Option<Array1<f64>>,
@@ -157,6 +168,10 @@ impl Transformer for StandardScaler {
 }
 
 #[derive(Debug, Clone, Default)]
+/// Scales each feature to the unit interval using its fitted minimum and range.
+///
+/// Constant training columns use range `1.0`, leaving a constant value at its
+/// minimum instead of dividing by zero.
 pub struct MinMaxScaler {
     min: Option<Array1<f64>>,
     range: Option<Array1<f64>>,
@@ -243,6 +258,7 @@ impl Transformer for MinMaxScaler {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Strategy used by [`SimpleImputer`] to replace `NaN` values.
 pub enum ImputeStrategy {
     #[default]
     Mean,
@@ -274,6 +290,10 @@ fn validate_impute_input(x: &Array2<f64>, n_features: Option<usize>) -> Result<(
 }
 
 #[derive(Debug, Clone)]
+/// Replaces `NaN` feature values with one fitted statistic per feature.
+///
+/// The default is [`ImputeStrategy::Mean`]. For `Constant`, set a finite
+/// replacement with [`SimpleImputer::with_fill_value`].
 pub struct SimpleImputer {
     strategy: ImputeStrategy,
     fill_value: f64,
@@ -418,6 +438,11 @@ impl Transformer for SimpleImputer {
 }
 
 #[derive(Debug, Clone, Default)]
+/// Converts sorted string labels to contiguous `usize` indices.
+///
+/// This is a specialized string-label API, not a [`crate::traits::Transformer`]:
+/// it accepts `Array1<String>` targets and exposes
+/// [`LabelEncoder::inverse_transform`].
 pub struct LabelEncoder {
     classes: Option<Vec<String>>,
 }
@@ -514,6 +539,8 @@ impl LabelEncoder {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Behavior for categories observed during [`OneHotEncoder`] transform that were
+/// not present during fit.
 pub enum UnknownCategoryHandling {
     #[default]
     Error,
@@ -521,6 +548,11 @@ pub enum UnknownCategoryHandling {
 }
 
 #[derive(Debug, Clone, Default)]
+/// Encodes string categories as binary numeric columns.
+///
+/// This is a specialized `Array2<String>` API, not a
+/// [`crate::traits::Transformer`]. Categories are sorted independently for each
+/// input column. The default unknown-category policy is [`UnknownCategoryHandling::Error`].
 pub struct OneHotEncoder {
     handle_unknown: UnknownCategoryHandling,
     categories: Option<Vec<Vec<String>>>,
@@ -743,6 +775,9 @@ fn polynomial_terms(n_features: usize, degree: usize) -> Vec<Vec<usize>> {
 }
 
 #[derive(Debug, Clone)]
+/// Expands numeric feature rows with monomial terms up to a configured degree.
+///
+/// The default degree is `2` and no bias column is included.
 pub struct PolynomialFeatures {
     degree: usize,
     include_bias: bool,

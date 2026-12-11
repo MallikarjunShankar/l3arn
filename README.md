@@ -82,6 +82,38 @@ fn main() -> l3arn::error::Result<()> {
 }
 ```
 
+## Classification with string labels
+
+Classification estimators accept `usize` class indices. `LabelEncoder` converts
+string categories to sorted contiguous indices for fitting and predictions back
+to strings for display:
+
+```rust
+use l3arn::classification::LogisticRegression;
+use l3arn::preprocessing::LabelEncoder;
+use l3arn::traits::{Estimator, Predictor};
+use ndarray::array;
+
+fn main() -> l3arn::error::Result<()> {
+    let labels = array![
+        "cat".to_string(),
+        "cat".to_string(),
+        "dog".to_string(),
+        "dog".to_string()
+    ];
+    let mut encoder = LabelEncoder::new();
+    let y = encoder.fit_transform(&labels)?;
+
+    let x = array![[-2.0], [-1.0], [1.0], [2.0]];
+    let mut model = LogisticRegression::new();
+    model.fit(&x, &y)?;
+
+    let predicted = model.predict(&array![[1.5]])?;
+    println!("prediction: {:?}", encoder.inverse_transform(&predicted)?);
+    Ok(())
+}
+```
+
 Runnable examples are in `examples/`. From the repository root, run one with:
 
 ```sh
@@ -94,7 +126,10 @@ For reproducible randomized clustering, provide a seed using the estimator's `wi
 
 ## Model serialization
 
-All 13 estimators support JSON round trips through `ModelSerialization`:
+All 13 estimators support JSON round trips through `ModelSerialization`.
+`to_json` and `from_json` convert a model to and from an in-memory JSON string;
+opening files, choosing paths, or persisting that string is the caller's
+responsibility:
 
 ```rust
 use l3arn::regression::LinearRegression;

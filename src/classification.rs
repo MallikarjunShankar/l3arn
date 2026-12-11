@@ -1,3 +1,9 @@
+//! Classification estimators and binary/multiclass label utilities.
+//!
+//! Classification targets are `usize` class indices, not arbitrary Rust strings.
+//! Use [`crate::preprocessing::LabelEncoder`] to convert sorted string categories
+//! into indices before fitting; predictions are also indices that can be mapped
+//! back with [`crate::preprocessing::LabelEncoder::inverse_transform`].
 use ndarray::{Array1, Array2};
 use serde::{Deserialize, Serialize};
 
@@ -7,6 +13,10 @@ use crate::serialization::{deserialize_model, serialize_model, ModelSerializatio
 use crate::traits::{Estimator, Predictor};
 
 #[derive(Debug, Clone)]
+/// Multiclass logistic regression with gradient descent.
+///
+/// Targets are `usize` class indices. The default learning rate is `0.01`,
+/// maximum iterations `1000`, tolerance `1e-4`, and L2 alpha `0.0`.
 pub struct LogisticRegression {
     learning_rate: f64,
     max_iter: usize,
@@ -339,6 +349,7 @@ impl Predictor for LogisticRegression {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// Distance function used by [`KNNClassifier`].
 pub enum DistanceMetric {
     #[default]
     Euclidean,
@@ -346,6 +357,7 @@ pub enum DistanceMetric {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// Voting scheme used to combine [`KNNClassifier`] neighbors.
 pub enum KnnWeights {
     #[default]
     Uniform,
@@ -353,6 +365,10 @@ pub enum KnnWeights {
 }
 
 #[derive(Debug, Clone)]
+/// K-nearest-neighbor classifier.
+///
+/// Targets are `usize` class indices. The default uses `k = 5`, Euclidean
+/// distance, and uniform neighbor weights.
 pub struct KNNClassifier {
     k: usize,
     metric: DistanceMetric,
@@ -579,6 +595,9 @@ fn mean_and_variance(values: &[f64]) -> (f64, f64) {
 }
 
 #[derive(Debug, Clone)]
+/// Gaussian naive-Bayes classifier.
+///
+/// Targets are `usize` class indices. The default variance smoothing is `1e-9`.
 pub struct GaussianNB {
     var_smoothing: f64,
     classes: Option<Vec<usize>>,
@@ -806,6 +825,9 @@ impl Predictor for GaussianNB {
 }
 
 #[derive(Debug, Clone)]
+/// Multinomial naive-Bayes classifier for non-negative count features.
+///
+/// Targets are `usize` class indices. The default additive smoothing is `1.0`.
 pub struct MultinomialNB {
     alpha: f64,
     classes: Option<Vec<usize>>,
@@ -1034,6 +1056,10 @@ impl Predictor for MultinomialNB {
 }
 
 #[derive(Debug, Clone)]
+/// Bernoulli naive-Bayes classifier for binary or thresholded features.
+///
+/// Targets are `usize` class indices. The default threshold is `0.0` and
+/// additive smoothing is `1.0`.
 pub struct BernoulliNB {
     alpha: f64,
     binarize: f64,

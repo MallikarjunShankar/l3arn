@@ -1,3 +1,7 @@
+//! JSON serialization for fitted and unfitted estimators.
+//!
+//! [`ModelSerialization`] converts a model to an in-memory JSON string and
+//! reconstructs it from a JSON string. It does not manage files or storage.
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +16,11 @@ struct ModelEnvelope<T> {
     model: T,
 }
 
+/// JSON round-trip support for estimators.
+///
+/// Serialization records a format version and model type. Deserialization
+/// verifies both and validates the restored fitted state. This trait handles
+/// in-memory JSON strings only; the application owns file I/O and persistence.
 pub trait ModelSerialization: Sized {
     fn to_json(&self) -> Result<String>;
     fn from_json(json: &str) -> Result<Self>;

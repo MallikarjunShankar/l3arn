@@ -1,3 +1,7 @@
+//! Supervised linear and polynomial regression estimators.
+//!
+//! Targets are dense `f64` arrays. Each estimator implements
+//! [`Estimator`] for fitting and [`Predictor`] for prediction.
 use ndarray::{s, Array1, Array2};
 use serde::{Deserialize, Serialize};
 
@@ -91,6 +95,10 @@ fn linear_predict(
 }
 
 #[derive(Debug, Clone)]
+/// Ordinary least-squares linear regression.
+///
+/// The default fits an intercept. Prediction requires fitting first and uses
+/// the same feature count that was fitted.
 pub struct LinearRegression {
     fit_intercept: bool,
     coefficients: Option<Array1<f64>>,
@@ -170,6 +178,10 @@ impl Predictor for LinearRegression {
 }
 
 #[derive(Debug, Clone)]
+/// Polynomial expansion followed by ordinary linear regression.
+///
+/// The default degree is `2` and the default omits the explicit bias term.
+/// Calling `predict` before fitting is an error.
 pub struct PolynomialRegression {
     degree: usize,
     include_bias: bool,
@@ -277,6 +289,10 @@ impl Predictor for PolynomialRegression {
 }
 
 #[derive(Debug, Clone)]
+/// Ridge regression with an L2 regularization penalty.
+///
+/// The default regularization strength is `1.0`; `alpha = 0.0` falls back to
+/// ordinary least squares. `alpha` must be finite and non-negative.
 pub struct RidgeRegression {
     alpha: f64,
     fit_intercept: bool,
@@ -416,6 +432,11 @@ impl Predictor for RidgeRegression {
 }
 
 #[derive(Debug, Clone)]
+/// Lasso-style regression using coordinate descent with an L1 penalty.
+///
+/// The default `alpha` is `1.0`, `max_iter` is `1000`, and `tol` is `1e-4`.
+/// `alpha` must be finite and non-negative, `max_iter` at least `1`, and `tol`
+/// finite and positive.
 pub struct LassoRegression {
     alpha: f64,
     fit_intercept: bool,

@@ -1,3 +1,9 @@
+//! Unsupervised clustering estimators.
+//!
+//! [`Clusterer`] models assign labels to training rows.
+//! [`Predictor`] models additionally assign
+//! labels to unseen feature rows. DBSCAN and agglomerative clustering do not
+//! implement `Predictor`, so they cannot predict unseen samples.
 use std::collections::BTreeSet;
 
 use ndarray::{Array1, Array2, ArrayView1};
@@ -11,6 +17,11 @@ use crate::serialization::{deserialize_model, serialize_model, ModelSerializatio
 use crate::traits::{Clusterer, Predictor};
 
 #[derive(Debug, Clone)]
+/// Lloyd-style K-means clustering with k-means++ initialization.
+///
+/// The default has `8` clusters, one initialization, `300` iterations, tolerance
+/// `1e-4`, and an operating-system-derived seed. Use [`KMeans::with_seed`] for
+/// reproducibility.
 pub struct KMeans {
     n_clusters: usize,
     n_init: usize,
@@ -369,9 +380,14 @@ impl Predictor for KMeans {
     }
 }
 
+/// Sentinel label used by [`DBSCAN`] for samples classified as noise.
 pub const NOISE: usize = usize::MAX;
 
 #[derive(Debug, Clone)]
+/// Density-based clustering that does not support prediction on unseen samples.
+///
+/// The default neighborhood radius is `0.5` and the minimum neighborhood size
+/// is `5`. Noise receives [`NOISE`] in the training labels.
 pub struct DBSCAN {
     eps: f64,
     min_samples: usize,
@@ -521,15 +537,23 @@ impl Clusterer for DBSCAN {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// Merge criterion for [`AgglomerativeClustering`].
 pub enum Linkage {
+    /// Merges clusters at their nearest pair of samples.
     Single,
+    /// Merges clusters at their farthest pair of samples.
     Complete,
+    /// Merges clusters using average pairwise distances between their samples.
     Average,
     #[default]
+    /// Minimizes the increase in within-cluster variance.
     Ward,
 }
 
 #[derive(Debug, Clone)]
+/// Bottom-up hierarchical clustering that does not support unseen predictions.
+///
+/// The default requests `2` clusters and uses Ward linkage.
 pub struct AgglomerativeClustering {
     n_clusters: usize,
     linkage: Linkage,
@@ -722,6 +746,7 @@ impl Clusterer for AgglomerativeClustering {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// Covariance representation used by [`GaussianMixture`].
 pub enum CovarianceType {
     #[default]
     Full,
@@ -729,6 +754,11 @@ pub enum CovarianceType {
 }
 
 #[derive(Debug, Clone)]
+/// Gaussian mixture model fitted with an expectation-maximization loop.
+///
+/// The default uses one full-covariance component, `100` iterations, tolerance
+/// `1e-3`, covariance regularization `1e-6`, and a random seed derived from the
+/// operating system.
 pub struct GaussianMixture {
     n_components: usize,
     max_iter: usize,

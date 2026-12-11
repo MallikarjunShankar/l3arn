@@ -1,3 +1,10 @@
+//! Regression, classification, and clustering evaluation metrics.
+//!
+//! Metric functions validate array lengths and, where applicable, finite values
+//! and the cluster/label conditions required for a defined result. Classification
+//! labels are `usize`; clustering labels use `usize`, with DBSCAN's
+//! [`crate::clustering::NOISE`] sentinel excluded from clustering validation
+//! where supported.
 use std::collections::{BTreeMap, BTreeSet};
 
 use ndarray::{Array1, Array2};
@@ -229,6 +236,9 @@ fn stable_mean(values: &Array1<f64>) -> Result<f64> {
     Ok(result)
 }
 
+/// Returns mean absolute error for two equally sized, finite `f64` arrays.
+///
+/// Empty or mismatched arrays are errors.
 pub fn mean_absolute_error(
     actual: &Array1<f64>,
     predicted: &Array1<f64>,
@@ -240,6 +250,7 @@ pub fn mean_absolute_error(
     summary.mean_absolute_error(actual.len())
 }
 
+/// Returns mean squared error for two equally sized, finite `f64` arrays.
 pub fn mean_squared_error(
     actual: &Array1<f64>,
     predicted: &Array1<f64>,
@@ -260,6 +271,7 @@ pub fn mean_squared_error(
     Ok(result)
 }
 
+/// Returns the square root of mean squared error for finite, equal-length arrays.
 pub fn root_mean_squared_error(
     actual: &Array1<f64>,
     predicted: &Array1<f64>,
@@ -301,6 +313,10 @@ fn checked_scaled_ratio(
     Ok(result)
 }
 
+/// Returns the coefficient of determination.
+///
+/// R2 is undefined for constant actual values (zero variance), in which case
+/// this function returns a singular-matrix error.
 pub fn r2_score(
     actual: &Array1<f64>,
     predicted: &Array1<f64>,
@@ -365,6 +381,7 @@ pub fn r2_score(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Class-averaging mode for precision, recall, and F1.
 pub enum Average {
     Binary { positive_label: usize },
     Micro,
@@ -473,6 +490,9 @@ fn build_confusion_matrix(
     Ok((matrix, classes))
 }
 
+/// Builds a confusion matrix and returns its sorted class labels.
+///
+/// Rows represent actual labels and columns represent predicted labels.
 pub fn confusion_matrix(
     actual: &Array1<usize>,
     predicted: &Array1<usize>,
@@ -680,6 +700,7 @@ fn calculate_metric(
     }
 }
 
+/// Returns the fraction of matching actual and predicted labels.
 pub fn accuracy(
     actual: &Array1<usize>,
     predicted: &Array1<usize>,
@@ -694,6 +715,7 @@ pub fn accuracy(
     Ok(correct as f64 / actual.len() as f64)
 }
 
+/// Calculates precision using the requested averaging mode.
 pub fn precision(
     actual: &Array1<usize>,
     predicted: &Array1<usize>,
@@ -702,6 +724,7 @@ pub fn precision(
     calculate_metric(actual, predicted, average, MetricKind::Precision)
 }
 
+/// Calculates recall using the requested averaging mode.
 pub fn recall(
     actual: &Array1<usize>,
     predicted: &Array1<usize>,
@@ -710,6 +733,7 @@ pub fn recall(
     calculate_metric(actual, predicted, average, MetricKind::Recall)
 }
 
+/// Calculates F1 using the requested averaging mode.
 pub fn f1_score(
     actual: &Array1<usize>,
     predicted: &Array1<usize>,
@@ -718,6 +742,9 @@ pub fn f1_score(
     calculate_metric(actual, predicted, average, MetricKind::F1)
 }
 
+/// Returns macro-averaged recall, also called balanced accuracy.
+///
+/// Empty or mismatched label arrays are errors.
 pub fn balanced_accuracy(
     actual: &Array1<usize>,
     predicted: &Array1<usize>,
@@ -926,6 +953,9 @@ fn scaled_nonnegative_sum(a: f64, b: f64) -> ScaledMagnitude {
     }
 }
 
+/// Calculates the mean silhouette coefficient for finite feature and label arrays.
+///
+/// This requires at least two clusters and fewer clusters than non-noise samples.
 pub fn silhouette_score(
     x: &Array2<f64>,
     labels: &Array1<usize>,
@@ -1051,6 +1081,9 @@ pub fn silhouette_score(
     Ok(silhouette_mean)
 }
 
+/// Calculates the Davies-Bouldin cluster validity index.
+///
+/// Each label must identify a non-empty cluster with a distinct centroid.
 pub fn davies_bouldin_score(
     x: &Array2<f64>,
     labels: &Array1<usize>,
@@ -1239,6 +1272,9 @@ fn scaled_sum_squares_ratio(
     Ok(result)
 }
 
+/// Calculates the Calinski-Harabasz cluster validity index.
+///
+/// It requires more samples than clusters and non-zero within-cluster dispersion.
 pub fn calinski_harabasz_score(
     x: &Array2<f64>,
     labels: &Array1<usize>,
@@ -1362,6 +1398,9 @@ fn increment_map_count<K: Ord>(
     checked_increment(count, context)
 }
 
+/// Calculates the adjusted Rand index for two equal-length `usize` partitions.
+///
+/// It requires at least two samples.
 pub fn adjusted_rand_score(
     actual: &Array1<usize>,
     predicted: &Array1<usize>,

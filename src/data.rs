@@ -1,3 +1,8 @@
+//! Dense datasets and CSV loading helpers.
+//!
+//! Datasets pair an `Array2<f64>` feature matrix with a typed target array.
+//! [`load_csv`] is the CSV entry point; empty numeric feature cells become
+//! `NaN`, while the target column is parsed to the requested target type.
 use std::path::Path;
 use std::str::FromStr;
 
@@ -9,6 +14,11 @@ use rand_chacha::ChaCha8Rng;
 use crate::error::{MlError, Result};
 
 #[derive(Debug, Clone)]
+/// A validated pair of dense feature rows and targets.
+///
+/// `T` is commonly `f64` for regression or `usize` for encoded classification
+/// labels. Construction requires at least one sample and feature, matching
+/// feature and target sample counts, and it does not impose finiteness checks.
 pub struct Dataset<T> {
     x: Array2<f64>,
     y: Array1<T>,
@@ -137,6 +147,13 @@ impl<T: Clone> Dataset<T> {
     }
 }
 
+/// Loads numeric feature columns and a parsed target column from a CSV file.
+///
+/// The first row must contain headers. Every non-target cell must parse as
+/// `f64`; an empty feature cell is represented by `NaN`. The target column is
+/// parsed with [`FromStr`] to `T`, and no target value may be empty. CSV I/O,
+/// header, shape, missing-target, and parsing failures are returned through
+/// [`MlError`].
 pub fn load_csv<T>(path: impl AsRef<Path>, target_column: &str) -> Result<(Dataset<T>, Vec<String>)>
 where
     T: FromStr,

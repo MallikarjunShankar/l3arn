@@ -1,9 +1,15 @@
+//! Shared error and result types used throughout L3arn.
 use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, MlError>;
 
 #[derive(Debug, Error)]
 #[non_exhaustive]
+/// Errors produced by L3arn operations.
+///
+/// Variants describe caller-actionable input, fitted-state, numerical, CSV,
+/// and serialization failures. This enum is non-exhaustive so future error
+/// categories do not break matches written by downstream users.
 pub enum MlError {
     #[error("{estimator} has not been fitted; call `fit` before using it")]
     NotFitted { estimator: &'static str },
