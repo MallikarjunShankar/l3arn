@@ -3,6 +3,7 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 use crate::error::{MlError, Result};
+use crate::math::{cholesky, log_sum_exp};
 use crate::traits::{Clusterer, Predictor};
 
 #[derive(Debug, Clone)]
@@ -713,5 +714,420 @@ impl Clusterer for AgglomerativeClustering {
         self.labels.as_ref().ok_or(MlError::NotFitted {
             estimator: "AgglomerativeClustering",
         })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CovarianceType {
+    #[default]
+    Full,
+    Diag,
+}
+
+#[derive(Debug, Clone)]
+pub struct GaussianMixture {
+    n_components: usize,
+    max_iter: usize,
+    tol: f64,
+    reg_covar: f64,
+    covariance_type: CovarianceType,
+    seed: Option<u64>,
+    weights: Option<Array1<f64>>,
+    means: Option<Array2<f64>>,
+    covariances: Option<Vec<Array2<f64>>>,
+    labels: Option<Array1<usize>>,
+    n_iter: Option<usize>,
+}
+
+impl Default for GaussianMixture {
+    fn default() -> Self {
+        Self {
+            n_components: 1,
+            max_iter: 100,
+            tol: 1e-3,
+            reg_covar: 1e-6,
+            covariance_type: CovarianceType::Full,
+            seed: None,
+            weights: None,
+            means: None,
+            covariances: None,
+            labels: None,
+            n_iter: None,
+        }
+    }
+}
+
+impl GaussianMixture {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_n_components(mut self, n_components: usize) -> Self {
+        self.n_components = n_components;
+        self
+    }
+
+    pub fn with_max_iter(mut self, max_iter: usize) -> Self {
+        self.max_iter = max_iter;
+        self
+    }
+
+    pub fn with_tol(mut self, tol: f64) -> Self {
+        self.tol = tol;
+        self
+    }
+
+    pub fn with_reg_covar(mut self, reg_covar: f64) -> Self {
+        self.reg_covar = reg_covar;
+        self
+    }
+
+    pub fn with_covariance_type(mut self, covariance_type: CovarianceType) -> Self {
+        self.covariance_type = covariance_type;
+        self
+    }
+
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = Some(seed);
+        self
+    }
+
+    pub fn weights(&self) -> Option<&Array1<f64>> {
+        self.weights.as_ref()
+    }
+
+    pub fn means(&self) -> Option<&Array2<f64>> {
+        self.means.as_ref()
+    }
+
+    pub fn covariances(&self) -> Option<&[Array2<f64>]> {
+        self.covariances.as_deref()
+    }
+
+    pub fn n_iter(&self) -> Option<usize> {
+        self.n_iter
+    }
+}
+
+fn gmm_log_prob(
+    x: &Array2<f64>,
+    weights: &Array1<f64>,
+    means: &Array2<f64>,
+    covs: &[Array2<f64>],
+    covariance_type: CovarianceType,
+) -> Result<Array2<f64>> {
+    let n = x.nrows();
+    let d = x.ncols();
+    let k = weights.len();
+    let ln_two_pi = (2.0 * std::f64::consts::PI).ln();
+    let mut out = Array2::<f64>::zeros((n, k));
+
+    for c in 0..k {
+        let lw = weights[c].ln();
+        match covariance_type {
+            CovarianceType::Full => {
+                let l = cholesky(&covs[c])?;
+                let log_det: f64 = 2.0 * (0..d).map(|i| l[[i, i]].ln()).sum::<f64>();
+                let mut z = vec![0.0_f64; d];
+                for r in 0..n {
+                    for i in 0..d {
+                        let mut s = x[[r, i]] - means[[c, i]];
+                        for j in 0..i {
+                            s -= l[[i, j]] * z[j];
+                        }
+                        z[i] = s / l[[i, i]];
+                    }
+                    let maha: f64 = z.iter().map(|v| v * v).sum();
+                    out[[r, c]] = lw - 0.5 * (d as f64 * ln_two_pi + log_det + maha);
+                }
+            }
+            CovarianceType::Diag => {
+                let vars: Vec<f64> = (0..d).map(|i| covs[c][[i, i]]).collect();
+                if vars.iter().any(|v| !(*v > 0.0) || !v.is_finite()) {
+                    return Err(MlError::Singular {
+                        context: format!(
+                            "diagonal covariance of component {c} is not positive definite"
+                        ),
+                    });
+                }
+                let log_det: f64 = vars.iter().map(|v| v.ln()).sum();
+                for r in 0..n {
+                    let mut maha = 0.0_f64;
+                    for i in 0..d {
+                        let diff = x[[r, i]] - means[[c, i]];
+                        maha += diff * diff / vars[i];
+                    }
+                    out[[r, c]] = lw - 0.5 * (d as f64 * ln_two_pi + log_det + maha);
+                }
+            }
+        }
+    }
+
+    if out.iter().any(|v| !v.is_finite()) {
+        return Err(MlError::NonFiniteValue {
+            context: "component log probability became non-finite".to_string(),
+        });
+    }
+    Ok(out)
+}
+
+fn gmm_e_step(log_prob: &Array2<f64>) -> Result<(Array2<f64>, f64)> {
+    let n = log_prob.nrows();
+    let k = log_prob.ncols();
+    let mut resp = Array2::<f64>::zeros((n, k));
+    let mut total = 0.0_f64;
+    for r in 0..n {
+        let row = log_prob.row(r).to_owned();
+        let lse = log_sum_exp(&row)?;
+        for c in 0..k {
+            resp[[r, c]] = (row[c] - lse).exp();
+        }
+        total += lse;
+    }
+    let lower_bound = total / n as f64;
+    if !lower_bound.is_finite() {
+        return Err(MlError::NonFiniteValue {
+            context: "log-likelihood became non-finite".to_string(),
+        });
+    }
+    Ok((resp, lower_bound))
+}
+
+fn gmm_m_step(
+    x: &Array2<f64>,
+    resp: &Array2<f64>,
+    fallback_means: &Array2<f64>,
+    reg_covar: f64,
+    covariance_type: CovarianceType,
+) -> Result<(Array1<f64>, Array2<f64>, Vec<Array2<f64>>)> {
+    let n = x.nrows();
+    let d = x.ncols();
+    let k = resp.ncols();
+
+    let mut nk = Array1::<f64>::zeros(k);
+    let mut raw = vec![0.0_f64; k];
+    for c in 0..k {
+        let s: f64 = resp.column(c).sum();
+        raw[c] = s;
+        nk[c] = s + 10.0 * f64::EPSILON;
+    }
+    let nk_total = nk.sum();
+    let weights = &nk / nk_total;
+
+    let mut means = Array2::<f64>::zeros((k, d));
+    for c in 0..k {
+        if raw[c] <= 0.0 {
+            means.row_mut(c).assign(&fallback_means.row(c));
+            continue;
+        }
+        for r in 0..n {
+            let w = resp[[r, c]];
+            if w != 0.0 {
+                for j in 0..d {
+                    means[[c, j]] += w * x[[r, j]];
+                }
+            }
+        }
+        for j in 0..d {
+            means[[c, j]] /= raw[c];
+        }
+    }
+
+    let mut covs: Vec<Array2<f64>> = Vec::with_capacity(k);
+    for c in 0..k {
+        let mut cov = Array2::<f64>::zeros((d, d));
+        let mut diff = vec![0.0_f64; d];
+        for r in 0..n {
+            let w = resp[[r, c]];
+            if w == 0.0 {
+                continue;
+            }
+            for j in 0..d {
+                diff[j] = x[[r, j]] - means[[c, j]];
+            }
+            match covariance_type {
+                CovarianceType::Full => {
+                    for a in 0..d {
+                        for b in a..d {
+                            cov[[a, b]] += w * diff[a] * diff[b];
+                        }
+                    }
+                }
+                CovarianceType::Diag => {
+                    for a in 0..d {
+                        cov[[a, a]] += w * diff[a] * diff[a];
+                    }
+                }
+            }
+        }
+        for a in 0..d {
+            for b in a..d {
+                let v = if raw[c] > 0.0 { cov[[a, b]] / raw[c] } else { 0.0 };
+                cov[[a, b]] = v;
+                cov[[b, a]] = v;
+            }
+            cov[[a, a]] += reg_covar;
+        }
+        covs.push(cov);
+    }
+
+    if weights.iter().any(|v| !v.is_finite())
+        || means.iter().any(|v| !v.is_finite())
+        || covs.iter().any(|m| m.iter().any(|v| !v.is_finite()))
+    {
+        return Err(MlError::NonFiniteValue {
+            context: "mixture parameters overflowed".to_string(),
+        });
+    }
+
+    Ok((weights, means, covs))
+}
+
+fn argmax_rows(log_prob: &Array2<f64>) -> Array1<usize> {
+    let mut out = Vec::with_capacity(log_prob.nrows());
+    for row in log_prob.rows() {
+        let mut best = 0usize;
+        let mut best_v = row[0];
+        for (j, &v) in row.iter().enumerate().skip(1) {
+            if v > best_v {
+                best_v = v;
+                best = j;
+            }
+        }
+        out.push(best);
+    }
+    Array1::from_vec(out)
+}
+
+impl Clusterer for GaussianMixture {
+    fn fit(&mut self, x: &Array2<f64>) -> Result<()> {
+        if self.n_components == 0 {
+            return Err(MlError::InvalidParameter {
+                name: "n_components",
+                reason: "must be at least 1".to_string(),
+            });
+        }
+        if self.max_iter == 0 {
+            return Err(MlError::InvalidParameter {
+                name: "max_iter",
+                reason: "must be at least 1".to_string(),
+            });
+        }
+        if !self.tol.is_finite() || self.tol < 0.0 {
+            return Err(MlError::InvalidParameter {
+                name: "tol",
+                reason: format!("must be finite and non-negative, got {}", self.tol),
+            });
+        }
+        if !self.reg_covar.is_finite() || self.reg_covar < 0.0 {
+            return Err(MlError::InvalidParameter {
+                name: "reg_covar",
+                reason: format!("must be finite and non-negative, got {}", self.reg_covar),
+            });
+        }
+        if x.nrows() == 0 || x.ncols() == 0 {
+            return Err(MlError::EmptyInput {
+                context: "input matrix has no rows or no columns".to_string(),
+            });
+        }
+        if x.iter().any(|v| !v.is_finite()) {
+            return Err(MlError::NonFiniteValue {
+                context: "input matrix".to_string(),
+            });
+        }
+        let n = x.nrows();
+        let k = self.n_components;
+        if k > n {
+            return Err(MlError::InvalidParameter {
+                name: "n_components",
+                reason: format!(
+                    "must not exceed the number of samples ({}), got {}",
+                    n, k
+                ),
+            });
+        }
+
+        let mut rng = match self.seed {
+            Some(s) => ChaCha8Rng::seed_from_u64(s),
+            None => ChaCha8Rng::from_os_rng(),
+        };
+
+        let centroids = init_plus_plus(x, k, &mut rng)?;
+        let (initial_labels, _) = assign(x, &centroids)?;
+        let mut resp = Array2::<f64>::zeros((n, k));
+        for (i, &l) in initial_labels.iter().enumerate() {
+            resp[[i, l]] = 1.0;
+        }
+
+        let (mut weights, mut means, mut covs) =
+            gmm_m_step(x, &resp, &centroids, self.reg_covar, self.covariance_type)?;
+
+        let mut prev = f64::NEG_INFINITY;
+        let mut n_iter = 0usize;
+        for iteration in 0..self.max_iter {
+            n_iter = iteration + 1;
+            let log_prob = gmm_log_prob(x, &weights, &means, &covs, self.covariance_type)?;
+            let (new_resp, lower_bound) = gmm_e_step(&log_prob)?;
+            if iteration > 0 && (lower_bound - prev).abs() <= self.tol {
+                break;
+            }
+            prev = lower_bound;
+            let (w, m, c) =
+                gmm_m_step(x, &new_resp, &means, self.reg_covar, self.covariance_type)?;
+            weights = w;
+            means = m;
+            covs = c;
+        }
+
+        let final_log_prob = gmm_log_prob(x, &weights, &means, &covs, self.covariance_type)?;
+        let labels = argmax_rows(&final_log_prob);
+
+        self.weights = Some(weights);
+        self.means = Some(means);
+        self.covariances = Some(covs);
+        self.labels = Some(labels);
+        self.n_iter = Some(n_iter);
+        Ok(())
+    }
+
+    fn labels(&self) -> Result<&Array1<usize>> {
+        self.labels.as_ref().ok_or(MlError::NotFitted {
+            estimator: "GaussianMixture",
+        })
+    }
+}
+
+impl Predictor for GaussianMixture {
+    type Output = usize;
+
+    fn predict(&self, x: &Array2<f64>) -> Result<Array1<usize>> {
+        let (weights, means, covs) = match (&self.weights, &self.means, &self.covariances) {
+            (Some(w), Some(m), Some(c)) => (w, m, c),
+            _ => {
+                return Err(MlError::NotFitted {
+                    estimator: "GaussianMixture",
+                });
+            }
+        };
+
+        if x.nrows() == 0 || x.ncols() == 0 {
+            return Err(MlError::EmptyInput {
+                context: "prediction matrix has no rows or no columns".to_string(),
+            });
+        }
+        if x.ncols() != means.ncols() {
+            return Err(MlError::ShapeMismatch {
+                expected: format!("{} features", means.ncols()),
+                actual: format!("{} features", x.ncols()),
+            });
+        }
+        if x.iter().any(|v| !v.is_finite()) {
+            return Err(MlError::NonFiniteValue {
+                context: "prediction features".to_string(),
+            });
+        }
+
+        let log_prob = gmm_log_prob(x, weights, means, covs, self.covariance_type)?;
+        Ok(argmax_rows(&log_prob))
     }
 }
