@@ -514,3 +514,204 @@ impl Clusterer for DBSCAN {
         })
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Linkage {
+    Single,
+    Complete,
+    Average,
+    #[default]
+    Ward,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgglomerativeClustering {
+    n_clusters: usize,
+    linkage: Linkage,
+    labels: Option<Array1<usize>>,
+}
+
+impl Default for AgglomerativeClustering {
+    fn default() -> Self {
+        Self {
+            n_clusters: 2,
+            linkage: Linkage::Ward,
+            labels: None,
+        }
+    }
+}
+
+impl AgglomerativeClustering {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_n_clusters(mut self, n_clusters: usize) -> Self {
+        self.n_clusters = n_clusters;
+        self
+    }
+
+    pub fn with_linkage(mut self, linkage: Linkage) -> Self {
+        self.linkage = linkage;
+        self
+    }
+}
+
+fn weighted_average(da: f64, db: f64, na: f64, nb: f64) -> f64 {
+    let total = na + nb;
+    (na / total) * da + (nb / total) * db
+}
+
+fn ward_update(dam: f64, dbm: f64, dab: f64, na: f64, nb: f64, nm: f64) -> f64 {
+    let total = na + nb + nm;
+    let scale = dam.max(dbm).max(dab);
+    if scale <= 0.0 {
+        return 0.0;
+    }
+    let a = dam / scale;
+    let b = dbm / scale;
+    let c = dab / scale;
+    let value = ((na + nm) / total) * a + ((nb + nm) / total) * b - (nm / total) * c;
+    let result = value * scale;
+    if result < 0.0 { 0.0 } else { result }
+}
+
+impl Clusterer for AgglomerativeClustering {
+    fn fit(&mut self, x: &Array2<f64>) -> Result<()> {
+        if self.n_clusters == 0 {
+            return Err(MlError::InvalidParameter {
+                name: "n_clusters",
+                reason: "must be at least 1".to_string(),
+            });
+        }
+        if x.nrows() == 0 || x.ncols() == 0 {
+            return Err(MlError::EmptyInput {
+                context: "input matrix has no rows or no columns".to_string(),
+            });
+        }
+        if x.iter().any(|v| !v.is_finite()) {
+            return Err(MlError::NonFiniteValue {
+                context: "input matrix".to_string(),
+            });
+        }
+        let n = x.nrows();
+        if self.n_clusters > n {
+            return Err(MlError::InvalidParameter {
+                name: "n_clusters",
+                reason: format!(
+                    "must not exceed the number of samples ({}), got {}",
+                    n, self.n_clusters
+                ),
+            });
+        }
+
+        let ward = self.linkage == Linkage::Ward;
+        let mut dist = vec![vec![0.0_f64; n]; n];
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let d = if ward {
+                    let s = sq_dist(x.row(i), x.row(j));
+                    if !s.is_finite() {
+                        return Err(MlError::NonFiniteValue {
+                            context: "squared distance overflowed".to_string(),
+                        });
+                    }
+                    s
+                } else {
+                    let e = euclidean(x.row(i), x.row(j));
+                    if !e.is_finite() {
+                        return Err(MlError::NonFiniteValue {
+                            context: "distance overflowed".to_string(),
+                        });
+                    }
+                    e
+                };
+                dist[i][j] = d;
+                dist[j][i] = d;
+            }
+        }
+
+        let mut active = vec![true; n];
+        let mut sizes = vec![1usize; n];
+        let mut members: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
+        let mut remaining = n;
+
+        while remaining > self.n_clusters {
+            let mut best = f64::INFINITY;
+            let mut pair = (0usize, 0usize);
+            let mut found = false;
+            for i in 0..n {
+                if !active[i] {
+                    continue;
+                }
+                for j in (i + 1)..n {
+                    if !active[j] {
+                        continue;
+                    }
+                    if !found || dist[i][j] < best {
+                        best = dist[i][j];
+                        pair = (i, j);
+                        found = true;
+                    }
+                }
+            }
+            if !found {
+                return Err(MlError::Singular {
+                    context: "no pair of clusters available to merge".to_string(),
+                });
+            }
+
+            let (a, b) = pair;
+            let na = sizes[a] as f64;
+            let nb = sizes[b] as f64;
+            let dab = dist[a][b];
+            for m in 0..n {
+                if !active[m] || m == a || m == b {
+                    continue;
+                }
+                let dam = dist[a][m];
+                let dbm = dist[b][m];
+                let nm = sizes[m] as f64;
+                let updated = match self.linkage {
+                    Linkage::Single => dam.min(dbm),
+                    Linkage::Complete => dam.max(dbm),
+                    Linkage::Average => weighted_average(dam, dbm, na, nb),
+                    Linkage::Ward => ward_update(dam, dbm, dab, na, nb, nm),
+                };
+                if !updated.is_finite() {
+                    return Err(MlError::NonFiniteValue {
+                        context: "linkage distance became non-finite".to_string(),
+                    });
+                }
+                dist[a][m] = updated;
+                dist[m][a] = updated;
+            }
+
+            let moved = std::mem::take(&mut members[b]);
+            members[a].extend(moved);
+            sizes[a] += sizes[b];
+            active[b] = false;
+            remaining -= 1;
+        }
+
+        let mut labels = vec![0usize; n];
+        let mut next = 0usize;
+        for c in 0..n {
+            if active[c] {
+                for &i in &members[c] {
+                    labels[i] = next;
+                }
+                next += 1;
+            }
+        }
+
+        self.labels = Some(Array1::from_vec(labels));
+        Ok(())
+    }
+
+    fn labels(&self) -> Result<&Array1<usize>> {
+        self.labels.as_ref().ok_or(MlError::NotFitted {
+            estimator: "AgglomerativeClustering",
+        })
+    }
+}
