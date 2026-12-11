@@ -1,8 +1,10 @@
 use ndarray::{s, Array1, Array2};
+use serde::{Deserialize, Serialize};
 
 use crate::error::{MlError, Result};
 use crate::math::{solve_cholesky, solve_qr};
 use crate::preprocessing::PolynomialFeatures;
+use crate::serialization::{deserialize_model, serialize_model, ModelSerialization};
 use crate::traits::{Estimator, Predictor, Transformer};
 
 fn stable_mean<'a>(values: impl Iterator<Item = &'a f64> + Clone) -> f64 {
@@ -562,7 +564,9 @@ impl Estimator for LassoRegression {
                 let rho = col.dot(&residual) / n_samples + col_sq[j] * w[j];
                 if !rho.is_finite() {
                     return Err(MlError::NonFiniteValue {
-                        context: format!("coordinate update statistic for feature {j} became non-finite"),
+                        context: format!(
+                            "coordinate update statistic for feature {j} became non-finite"
+                        ),
                     });
                 }
                 let new_w = soft_threshold(rho, self.alpha) / col_sq[j];
@@ -622,5 +626,368 @@ impl Predictor for LassoRegression {
         };
 
         linear_predict(x, coefficients, intercept)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct LinearRegressionState {
+    fit_intercept: bool,
+    coefficients: Option<Array1<f64>>,
+    intercept: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RidgeRegressionState {
+    alpha: f64,
+    fit_intercept: bool,
+    coefficients: Option<Array1<f64>>,
+    intercept: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LassoRegressionState {
+    alpha: f64,
+    fit_intercept: bool,
+    max_iter: usize,
+    tol: f64,
+    coefficients: Option<Array1<f64>>,
+    intercept: Option<f64>,
+    n_iter: Option<usize>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PolynomialRegressionState {
+    degree: usize,
+    include_bias: bool,
+    transformer_n_features: Option<usize>,
+    model: Option<LinearRegressionState>,
+}
+
+fn invalid_serialized_state(message: impl Into<String>) -> MlError {
+    MlError::Serialization(message.into())
+}
+
+fn validate_learned_parameters(
+    estimator: &str,
+    fit_intercept: bool,
+    coefficients: Option<&Array1<f64>>,
+    intercept: Option<f64>,
+) -> Result<bool> {
+    match (coefficients, intercept) {
+        (None, None) => Ok(false),
+        (Some(coefficients), Some(intercept)) => {
+            if coefficients.is_empty() {
+                return Err(invalid_serialized_state(format!(
+                    "{estimator} has an empty coefficient array"
+                )));
+            }
+            if coefficients.iter().any(|value| !value.is_finite()) {
+                return Err(invalid_serialized_state(format!(
+                    "{estimator} contains non-finite coefficients"
+                )));
+            }
+            if !intercept.is_finite() {
+                return Err(invalid_serialized_state(format!(
+                    "{estimator} contains a non-finite intercept"
+                )));
+            }
+            if !fit_intercept && intercept != 0.0 {
+                return Err(invalid_serialized_state(format!(
+                    "{estimator} has a non-zero intercept while fit_intercept is false"
+                )));
+            }
+            Ok(true)
+        }
+        _ => Err(invalid_serialized_state(format!(
+            "{estimator} has inconsistent learned parameters"
+        ))),
+    }
+}
+
+fn validate_alpha(estimator: &str, alpha: f64) -> Result<()> {
+    if !alpha.is_finite() || alpha < 0.0 {
+        return Err(invalid_serialized_state(format!(
+            "{estimator} has an invalid alpha"
+        )));
+    }
+    Ok(())
+}
+
+impl LinearRegressionState {
+    fn from_model(model: &LinearRegression) -> Self {
+        Self {
+            fit_intercept: model.fit_intercept,
+            coefficients: model.coefficients.clone(),
+            intercept: model.intercept,
+        }
+    }
+
+    fn into_model(self) -> LinearRegression {
+        LinearRegression {
+            fit_intercept: self.fit_intercept,
+            coefficients: self.coefficients,
+            intercept: self.intercept,
+        }
+    }
+
+    fn validate(&self, estimator: &str) -> Result<bool> {
+        validate_learned_parameters(
+            estimator,
+            self.fit_intercept,
+            self.coefficients.as_ref(),
+            self.intercept,
+        )
+    }
+}
+
+impl ModelSerialization for LinearRegression {
+    fn to_json(&self) -> Result<String> {
+        let state = LinearRegressionState::from_model(self);
+        serialize_model("LinearRegression", &state)
+    }
+
+    fn from_json(json: &str) -> Result<Self> {
+        let state: LinearRegressionState = deserialize_model(json, "LinearRegression")?;
+        state.validate("LinearRegression")?;
+        Ok(state.into_model())
+    }
+}
+
+impl ModelSerialization for RidgeRegression {
+    fn to_json(&self) -> Result<String> {
+        let state = RidgeRegressionState {
+            alpha: self.alpha,
+            fit_intercept: self.fit_intercept,
+            coefficients: self.coefficients.clone(),
+            intercept: self.intercept,
+        };
+        serialize_model("RidgeRegression", &state)
+    }
+
+    fn from_json(json: &str) -> Result<Self> {
+        let state: RidgeRegressionState = deserialize_model(json, "RidgeRegression")?;
+
+        validate_alpha("RidgeRegression", state.alpha)?;
+        validate_learned_parameters(
+            "RidgeRegression",
+            state.fit_intercept,
+            state.coefficients.as_ref(),
+            state.intercept,
+        )?;
+
+        Ok(Self {
+            alpha: state.alpha,
+            fit_intercept: state.fit_intercept,
+            coefficients: state.coefficients,
+            intercept: state.intercept,
+        })
+    }
+}
+
+impl ModelSerialization for LassoRegression {
+    fn to_json(&self) -> Result<String> {
+        let state = LassoRegressionState {
+            alpha: self.alpha,
+            fit_intercept: self.fit_intercept,
+            max_iter: self.max_iter,
+            tol: self.tol,
+            coefficients: self.coefficients.clone(),
+            intercept: self.intercept,
+            n_iter: self.n_iter,
+        };
+        serialize_model("LassoRegression", &state)
+    }
+
+    fn from_json(json: &str) -> Result<Self> {
+        let state: LassoRegressionState = deserialize_model(json, "LassoRegression")?;
+
+        validate_alpha("LassoRegression", state.alpha)?;
+
+        if state.max_iter == 0 {
+            return Err(invalid_serialized_state(
+                "LassoRegression has an invalid max_iter",
+            ));
+        }
+        if !state.tol.is_finite() || state.tol <= 0.0 {
+            return Err(invalid_serialized_state(
+                "LassoRegression has an invalid tolerance",
+            ));
+        }
+
+        let fitted = validate_learned_parameters(
+            "LassoRegression",
+            state.fit_intercept,
+            state.coefficients.as_ref(),
+            state.intercept,
+        )?;
+
+        match (fitted, state.n_iter) {
+            (false, None) => {}
+            (true, Some(n_iter)) if n_iter > 0 && n_iter <= state.max_iter => {}
+            _ => {
+                return Err(invalid_serialized_state(
+                    "LassoRegression has inconsistent iteration state",
+                ));
+            }
+        }
+
+        Ok(Self {
+            alpha: state.alpha,
+            fit_intercept: state.fit_intercept,
+            max_iter: state.max_iter,
+            tol: state.tol,
+            coefficients: state.coefficients,
+            intercept: state.intercept,
+            n_iter: state.n_iter,
+        })
+    }
+}
+
+fn polynomial_width_for_state(
+    n_features: usize,
+    degree: usize,
+    include_bias: bool,
+) -> Option<usize> {
+    if n_features == 0 || degree == 0 {
+        return None;
+    }
+
+    let limit = (isize::MAX as u128) / (std::mem::size_of::<f64>() as u128);
+    let iterations = n_features.min(degree) as u128;
+    let degree = degree as u128;
+    let mut count = 1_u128;
+
+    for k in 1..=iterations {
+        let numerator = degree.checked_add(k)?;
+        count = count.checked_mul(numerator)? / k;
+
+        if count > limit {
+            return None;
+        }
+    }
+
+    let width = count
+        .checked_sub(1)?
+        .checked_add(u128::from(include_bias))?;
+
+    if width > limit {
+        return None;
+    }
+
+    usize::try_from(width).ok()
+}
+
+impl ModelSerialization for PolynomialRegression {
+    fn to_json(&self) -> Result<String> {
+        let transformer_n_features = match &self.transformer {
+            Some(transformer) => Some(
+                transformer
+                    .n_input_features()
+                    .ok_or_else(|| {
+                        invalid_serialized_state(
+                            "PolynomialRegression has an unfitted transformer",
+                        )
+                    })?,
+            ),
+            None => None,
+        };
+
+        let model = self
+            .model
+            .as_ref()
+            .map(LinearRegressionState::from_model);
+
+        let state = PolynomialRegressionState {
+            degree: self.degree,
+            include_bias: self.include_bias,
+            transformer_n_features,
+            model,
+        };
+
+        serialize_model("PolynomialRegression", &state)
+    }
+
+    fn from_json(json: &str) -> Result<Self> {
+        let state: PolynomialRegressionState =
+            deserialize_model(json, "PolynomialRegression")?;
+
+        if state.degree == 0 {
+            return Err(invalid_serialized_state(
+                "PolynomialRegression has an invalid degree",
+            ));
+        }
+
+        let (transformer, model) = match (state.transformer_n_features, state.model) {
+            (None, None) => (None, None),
+            (Some(n_features), Some(model_state)) => {
+                if n_features == 0 {
+                    return Err(invalid_serialized_state(
+                        "PolynomialRegression has an invalid input feature count",
+                    ));
+                }
+
+                let fitted = model_state.validate("PolynomialRegression")?;
+                if !fitted {
+                    return Err(invalid_serialized_state(
+                        "PolynomialRegression contains an unfitted inner model",
+                    ));
+                }
+
+                if model_state.fit_intercept != !state.include_bias {
+                    return Err(invalid_serialized_state(
+                        "PolynomialRegression inner model configuration is inconsistent",
+                    ));
+                }
+
+                let coefficients = model_state.coefficients.as_ref().ok_or_else(|| {
+                    invalid_serialized_state(
+                        "PolynomialRegression inner model is missing coefficients",
+                    )
+                })?;
+
+                let expected_width = polynomial_width_for_state(
+                    n_features,
+                    state.degree,
+                    state.include_bias,
+                )
+                .ok_or_else(|| {
+                    invalid_serialized_state(
+                        "PolynomialRegression configuration produces an invalid feature count",
+                    )
+                })?;
+
+                if coefficients.len() != expected_width {
+                    return Err(invalid_serialized_state(format!(
+                        "PolynomialRegression coefficient count does not match its expanded feature count: expected {expected_width}, found {}",
+                        coefficients.len()
+                    )));
+                }
+
+                let mut transformer = PolynomialFeatures::new()
+                    .with_degree(state.degree)
+                    .with_include_bias(state.include_bias);
+
+                let fit_input = Array2::<f64>::zeros((1, n_features));
+                transformer.fit(&fit_input).map_err(|error| {
+                    invalid_serialized_state(format!(
+                        "PolynomialRegression transformer state is invalid: {error}"
+                    ))
+                })?;
+
+                (Some(transformer), Some(model_state.into_model()))
+            }
+            _ => {
+                return Err(invalid_serialized_state(
+                    "PolynomialRegression has inconsistent transformer and model state",
+                ));
+            }
+        };
+
+        Ok(Self {
+            degree: state.degree,
+            include_bias: state.include_bias,
+            transformer,
+            model,
+        })
     }
 }

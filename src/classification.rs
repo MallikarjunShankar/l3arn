@@ -1,7 +1,9 @@
 use ndarray::{Array1, Array2};
+use serde::{Deserialize, Serialize};
 
 use crate::error::{MlError, Result};
 use crate::math::{log_sum_exp, softmax};
+use crate::serialization::{deserialize_model, serialize_model, ModelSerialization};
 use crate::traits::{Estimator, Predictor};
 
 #[derive(Debug, Clone)]
@@ -336,14 +338,14 @@ impl Predictor for LogisticRegression {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum DistanceMetric {
     #[default]
     Euclidean,
     Manhattan,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum KnnWeights {
     #[default]
     Uniform,
@@ -398,7 +400,11 @@ impl KNNClassifier {
     }
 }
 
-fn knn_distance(metric: DistanceMetric, a: ndarray::ArrayView1<f64>, b: ndarray::ArrayView1<f64>) -> f64 {
+fn knn_distance(
+    metric: DistanceMetric,
+    a: ndarray::ArrayView1<f64>,
+    b: ndarray::ArrayView1<f64>,
+) -> f64 {
     match metric {
         DistanceMetric::Euclidean => a
             .iter()
@@ -1267,5 +1273,711 @@ impl Predictor for BernoulliNB {
         }
 
         Ok(Array1::from_vec(out))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct LogisticRegressionState {
+    learning_rate: f64,
+    max_iter: usize,
+    tol: f64,
+    alpha: f64,
+    fit_intercept: bool,
+    classes: Option<Vec<usize>>,
+    weights: Option<Array2<f64>>,
+    intercepts: Option<Array1<f64>>,
+    n_iter: Option<usize>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct KNNClassifierState {
+    k: usize,
+    metric: DistanceMetric,
+    weights: KnnWeights,
+    train_x: Option<Array2<f64>>,
+    train_y: Option<Array1<usize>>,
+    classes: Option<Vec<usize>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct GaussianNBState {
+    var_smoothing: f64,
+    classes: Option<Vec<usize>>,
+    means: Option<Array2<f64>>,
+    variances: Option<Array2<f64>>,
+    priors: Option<Array1<f64>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct MultinomialNBState {
+    alpha: f64,
+    classes: Option<Vec<usize>>,
+    feature_log_prob: Option<Vec<Vec<Option<f64>>>>,
+    priors: Option<Array1<f64>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct BernoulliNBState {
+    alpha: f64,
+    binarize: f64,
+    classes: Option<Vec<usize>>,
+    feature_log_prob: Option<Vec<Vec<Option<f64>>>>,
+    feature_log_prob_neg: Option<Vec<Vec<Option<f64>>>>,
+    priors: Option<Array1<f64>>,
+}
+
+fn invalid_serialized_state(message: impl Into<String>) -> MlError {
+    MlError::Serialization(message.into())
+}
+
+fn validate_positive_finite(
+    estimator: &str,
+    parameter: &str,
+    value: f64,
+) -> Result<()> {
+    if !value.is_finite() || value <= 0.0 {
+        return Err(invalid_serialized_state(format!(
+            "{estimator} has an invalid {parameter}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_nonnegative_finite(
+    estimator: &str,
+    parameter: &str,
+    value: f64,
+) -> Result<()> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(invalid_serialized_state(format!(
+            "{estimator} has an invalid {parameter}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_sorted_classes(
+    estimator: &str,
+    classes: &[usize],
+    min_classes: usize,
+) -> Result<()> {
+    if classes.len() < min_classes || classes.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(invalid_serialized_state(format!(
+            "{estimator} has invalid class labels"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_priors(
+    estimator: &str,
+    classes: &[usize],
+    priors: &Array1<f64>,
+) -> Result<()> {
+    if priors.len() != classes.len() {
+        return Err(invalid_serialized_state(format!(
+            "{estimator} prior dimensions do not match its classes"
+        )));
+    }
+
+    if priors
+        .iter()
+        .any(|prior| !prior.is_finite() || *prior <= 0.0 || *prior > 1.0)
+    {
+        return Err(invalid_serialized_state(format!(
+            "{estimator} contains invalid class priors"
+        )));
+    }
+
+    let sum: f64 = priors.iter().sum();
+    if !sum.is_finite() || (sum - 1.0).abs() > 1e-8 {
+        return Err(invalid_serialized_state(format!(
+            "{estimator} class priors do not sum to one"
+        )));
+    }
+
+    Ok(())
+}
+
+fn validate_logistic_configuration(state: &LogisticRegressionState) -> Result<()> {
+    validate_positive_finite(
+        "LogisticRegression",
+        "learning_rate",
+        state.learning_rate,
+    )?;
+    validate_nonnegative_finite("LogisticRegression", "max_iter", state.max_iter as f64)?;
+
+    if state.max_iter == 0 {
+        return Err(invalid_serialized_state(
+            "LogisticRegression has an invalid max_iter",
+        ));
+    }
+
+    validate_positive_finite("LogisticRegression", "tol", state.tol)?;
+    validate_nonnegative_finite("LogisticRegression", "alpha", state.alpha)
+}
+
+fn validate_logistic_fitted_state(state: &LogisticRegressionState) -> Result<()> {
+    match (
+        &state.classes,
+        &state.weights,
+        &state.intercepts,
+        state.n_iter,
+    ) {
+        (None, None, None, None) => Ok(()),
+        (Some(classes), Some(weights), Some(intercepts), Some(n_iter)) => {
+            validate_sorted_classes("LogisticRegression", classes, 2)?;
+
+            if n_iter == 0 || n_iter > state.max_iter {
+                return Err(invalid_serialized_state(
+                    "LogisticRegression has an invalid iteration count",
+                ));
+            }
+
+            if weights.nrows() != classes.len() || weights.ncols() == 0 {
+                return Err(invalid_serialized_state(
+                    "LogisticRegression weight dimensions do not match its classes",
+                ));
+            }
+
+            if intercepts.len() != classes.len() {
+                return Err(invalid_serialized_state(
+                    "LogisticRegression intercept dimensions do not match its classes",
+                ));
+            }
+
+            if !all_finite_2d(weights) || intercepts.iter().any(|value| !value.is_finite()) {
+                return Err(invalid_serialized_state(
+                    "LogisticRegression contains non-finite learned parameters",
+                ));
+            }
+
+            if !state.fit_intercept && intercepts.iter().any(|value| *value != 0.0) {
+                return Err(invalid_serialized_state(
+                    "LogisticRegression has non-zero intercepts while fit_intercept is false",
+                ));
+            }
+
+            Ok(())
+        }
+        _ => Err(invalid_serialized_state(
+            "LogisticRegression has inconsistent fitted and unfitted state",
+        )),
+    }
+}
+
+impl ModelSerialization for LogisticRegression {
+    fn to_json(&self) -> Result<String> {
+        let state = LogisticRegressionState {
+            learning_rate: self.learning_rate,
+            max_iter: self.max_iter,
+            tol: self.tol,
+            alpha: self.alpha,
+            fit_intercept: self.fit_intercept,
+            classes: self.classes.clone(),
+            weights: self.weights.clone(),
+            intercepts: self.intercepts.clone(),
+            n_iter: self.n_iter,
+        };
+
+        serialize_model("LogisticRegression", &state)
+    }
+
+    fn from_json(json: &str) -> Result<Self> {
+        let state: LogisticRegressionState =
+            deserialize_model(json, "LogisticRegression")?;
+
+        validate_logistic_configuration(&state)?;
+        validate_logistic_fitted_state(&state)?;
+
+        Ok(Self {
+            learning_rate: state.learning_rate,
+            max_iter: state.max_iter,
+            tol: state.tol,
+            alpha: state.alpha,
+            fit_intercept: state.fit_intercept,
+            classes: state.classes,
+            weights: state.weights,
+            intercepts: state.intercepts,
+            n_iter: state.n_iter,
+        })
+    }
+}
+
+impl ModelSerialization for KNNClassifier {
+    fn to_json(&self) -> Result<String> {
+        let state = KNNClassifierState {
+            k: self.k,
+            metric: self.metric,
+            weights: self.weights,
+            train_x: self.train_x.clone(),
+            train_y: self.train_y.clone(),
+            classes: self.classes.clone(),
+        };
+
+        serialize_model("KNNClassifier", &state)
+    }
+
+    fn from_json(json: &str) -> Result<Self> {
+        let state: KNNClassifierState = deserialize_model(json, "KNNClassifier")?;
+
+        if state.k == 0 {
+            return Err(invalid_serialized_state(
+                "KNNClassifier has an invalid k",
+            ));
+        }
+
+        match (&state.train_x, &state.train_y, &state.classes) {
+            (None, None, None) => {}
+            (Some(train_x), Some(train_y), Some(classes)) => {
+                if train_x.nrows() == 0 || train_x.ncols() == 0 {
+                    return Err(invalid_serialized_state(
+                        "KNNClassifier has an empty training feature matrix",
+                    ));
+                }
+
+                if train_y.len() != train_x.nrows() {
+                    return Err(invalid_serialized_state(
+                        "KNNClassifier training labels do not match its training samples",
+                    ));
+                }
+
+                if state.k > train_x.nrows() {
+                    return Err(invalid_serialized_state(
+                        "KNNClassifier k exceeds the number of training samples",
+                    ));
+                }
+
+                if !all_finite_2d(train_x) {
+                    return Err(invalid_serialized_state(
+                        "KNNClassifier contains non-finite training features",
+                    ));
+                }
+
+                validate_sorted_classes("KNNClassifier", classes, 1)?;
+
+                let mut expected_classes: Vec<usize> = train_y.iter().copied().collect();
+                expected_classes.sort_unstable();
+                expected_classes.dedup();
+
+                if &expected_classes != classes {
+                    return Err(invalid_serialized_state(
+                        "KNNClassifier class labels do not match its training labels",
+                    ));
+                }
+            }
+            _ => {
+                return Err(invalid_serialized_state(
+                    "KNNClassifier has inconsistent fitted and unfitted state",
+                ));
+            }
+        }
+
+        Ok(Self {
+            k: state.k,
+            metric: state.metric,
+            weights: state.weights,
+            train_x: state.train_x,
+            train_y: state.train_y,
+            classes: state.classes,
+        })
+    }
+}
+
+impl ModelSerialization for GaussianNB {
+    fn to_json(&self) -> Result<String> {
+        let state = GaussianNBState {
+            var_smoothing: self.var_smoothing,
+            classes: self.classes.clone(),
+            means: self.means.clone(),
+            variances: self.variances.clone(),
+            priors: self.priors.clone(),
+        };
+
+        serialize_model("GaussianNB", &state)
+    }
+
+    fn from_json(json: &str) -> Result<Self> {
+        let state: GaussianNBState = deserialize_model(json, "GaussianNB")?;
+
+        validate_nonnegative_finite(
+            "GaussianNB",
+            "var_smoothing",
+            state.var_smoothing,
+        )?;
+
+        match (
+            &state.classes,
+            &state.means,
+            &state.variances,
+            &state.priors,
+        ) {
+            (None, None, None, None) => {}
+            (Some(classes), Some(means), Some(variances), Some(priors)) => {
+                validate_sorted_classes("GaussianNB", classes, 2)?;
+                validate_priors("GaussianNB", classes, priors)?;
+
+                if means.nrows() != classes.len()
+                    || variances.nrows() != classes.len()
+                    || means.ncols() == 0
+                    || means.ncols() != variances.ncols()
+                {
+                    return Err(invalid_serialized_state(
+                        "GaussianNB learned parameter dimensions are inconsistent",
+                    ));
+                }
+
+                if !all_finite_2d(means)
+                    || variances
+                        .iter()
+                        .any(|value| !value.is_finite() || *value <= 0.0)
+                {
+                    return Err(invalid_serialized_state(
+                        "GaussianNB contains invalid learned parameters",
+                    ));
+                }
+            }
+            _ => {
+                return Err(invalid_serialized_state(
+                    "GaussianNB has inconsistent fitted and unfitted state",
+                ));
+            }
+        }
+
+        Ok(Self {
+            var_smoothing: state.var_smoothing,
+            classes: state.classes,
+            means: state.means,
+            variances: state.variances,
+            priors: state.priors,
+        })
+    }
+}
+
+fn encode_log_probability_matrix(matrix: &Array2<f64>) -> Vec<Vec<Option<f64>>> {
+    matrix
+        .rows()
+        .into_iter()
+        .map(|row| {
+            row.iter()
+                .map(|value| {
+                    if *value == f64::NEG_INFINITY {
+                        None
+                    } else {
+                        Some(*value)
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn decode_log_probability_matrix(
+    estimator: &str,
+    field: &str,
+    rows: Vec<Vec<Option<f64>>>,
+) -> Result<Array2<f64>> {
+    if rows.is_empty() || rows[0].is_empty() {
+        return Err(invalid_serialized_state(format!(
+            "{estimator} has an empty {field} matrix"
+        )));
+    }
+
+    let n_rows = rows.len();
+    let n_cols = rows[0].len();
+    let mut values = Vec::with_capacity(n_rows.saturating_mul(n_cols));
+
+    for row in rows {
+        if row.len() != n_cols {
+            return Err(invalid_serialized_state(format!(
+                "{estimator} has inconsistent dimensions in {field}"
+            )));
+        }
+
+        for value in row {
+            match value {
+                Some(value) if value.is_finite() => values.push(value),
+                Some(_) => {
+                    return Err(invalid_serialized_state(format!(
+                        "{estimator} contains a non-finite value in {field}"
+                    )));
+                }
+                None => values.push(f64::NEG_INFINITY),
+            }
+        }
+    }
+
+    Array2::from_shape_vec((n_rows, n_cols), values).map_err(|error| {
+        invalid_serialized_state(format!(
+            "{estimator} has invalid {field} dimensions: {error}"
+        ))
+    })
+}
+
+fn validate_log_probability_values(
+    estimator: &str,
+    field: &str,
+    matrix: &Array2<f64>,
+) -> Result<()> {
+    if matrix.iter().any(|value| {
+        value.is_nan() || *value == f64::INFINITY || *value > 1e-10
+    }) {
+        return Err(invalid_serialized_state(format!(
+            "{estimator} contains invalid values in {field}"
+        )));
+    }
+
+    Ok(())
+}
+
+fn log_sum_exp_values(values: ndarray::ArrayView1<'_, f64>) -> Option<f64> {
+    let max = values
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+
+    if !max.is_finite() {
+        return None;
+    }
+
+    let sum: f64 = values.iter().map(|value| (*value - max).exp()).sum();
+    if !sum.is_finite() || sum <= 0.0 {
+        return None;
+    }
+
+    let result = max + sum.ln();
+    if result.is_finite() {
+        Some(result)
+    } else {
+        None
+    }
+}
+
+fn validate_multinomial_log_prob(
+    matrix: &Array2<f64>,
+) -> Result<()> {
+    validate_log_probability_values(
+        "MultinomialNB",
+        "feature log probabilities",
+        matrix,
+    )?;
+
+    for row in matrix.rows() {
+        let normalizer = log_sum_exp_values(row).ok_or_else(|| {
+            invalid_serialized_state(
+                "MultinomialNB has a class with no finite feature log probabilities",
+            )
+        })?;
+
+        if normalizer.abs() > 1e-8 {
+            return Err(invalid_serialized_state(
+                "MultinomialNB feature log probabilities are not normalized",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+impl ModelSerialization for MultinomialNB {
+    fn to_json(&self) -> Result<String> {
+        let state = MultinomialNBState {
+            alpha: self.alpha,
+            classes: self.classes.clone(),
+            feature_log_prob: self
+                .feature_log_prob
+                .as_ref()
+                .map(encode_log_probability_matrix),
+            priors: self.priors.clone(),
+        };
+
+        serialize_model("MultinomialNB", &state)
+    }
+
+    fn from_json(json: &str) -> Result<Self> {
+        let state: MultinomialNBState = deserialize_model(json, "MultinomialNB")?;
+
+        validate_nonnegative_finite("MultinomialNB", "alpha", state.alpha)?;
+
+        let feature_log_prob = match (
+            &state.classes,
+            &state.feature_log_prob,
+            &state.priors,
+        ) {
+            (None, None, None) => None,
+            (Some(classes), Some(_), Some(priors)) => {
+                validate_sorted_classes("MultinomialNB", classes, 2)?;
+                validate_priors("MultinomialNB", classes, priors)?;
+
+                let rows = state.feature_log_prob.ok_or_else(|| {
+                    invalid_serialized_state(
+                        "MultinomialNB is missing feature log probabilities",
+                    )
+                })?;
+
+                let matrix = decode_log_probability_matrix(
+                    "MultinomialNB",
+                    "feature log probabilities",
+                    rows,
+                )?;
+
+                if matrix.nrows() != classes.len() || matrix.ncols() == 0 {
+                    return Err(invalid_serialized_state(
+                        "MultinomialNB feature log probability dimensions do not match its classes",
+                    ));
+                }
+
+                validate_multinomial_log_prob(&matrix)?;
+                Some(matrix)
+            }
+            _ => {
+                return Err(invalid_serialized_state(
+                    "MultinomialNB has inconsistent fitted and unfitted state",
+                ));
+            }
+        };
+
+        Ok(Self {
+            alpha: state.alpha,
+            classes: state.classes,
+            feature_log_prob,
+            priors: state.priors,
+        })
+    }
+}
+
+fn log_add_exp(a: f64, b: f64) -> f64 {
+    if a == f64::NEG_INFINITY {
+        return b;
+    }
+    if b == f64::NEG_INFINITY {
+        return a;
+    }
+
+    let max = a.max(b);
+    max + ((a - max).exp() + (b - max).exp()).ln()
+}
+
+fn validate_bernoulli_log_prob(
+    log_pos: &Array2<f64>,
+    log_neg: &Array2<f64>,
+) -> Result<()> {
+    validate_log_probability_values(
+        "BernoulliNB",
+        "positive feature log probabilities",
+        log_pos,
+    )?;
+    validate_log_probability_values(
+        "BernoulliNB",
+        "negative feature log probabilities",
+        log_neg,
+    )?;
+
+    if log_pos.dim() != log_neg.dim() {
+        return Err(invalid_serialized_state(
+            "BernoulliNB positive and negative feature log probability dimensions differ",
+        ));
+    }
+
+    for (&positive, &negative) in log_pos.iter().zip(log_neg.iter()) {
+        let normalizer = log_add_exp(positive, negative);
+
+        if !normalizer.is_finite() || normalizer.abs() > 1e-8 {
+            return Err(invalid_serialized_state(
+                "BernoulliNB positive and negative feature probabilities are inconsistent",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+impl ModelSerialization for BernoulliNB {
+    fn to_json(&self) -> Result<String> {
+        let state = BernoulliNBState {
+            alpha: self.alpha,
+            binarize: self.binarize,
+            classes: self.classes.clone(),
+            feature_log_prob: self
+                .feature_log_prob
+                .as_ref()
+                .map(encode_log_probability_matrix),
+            feature_log_prob_neg: self
+                .feature_log_prob_neg
+                .as_ref()
+                .map(encode_log_probability_matrix),
+            priors: self.priors.clone(),
+        };
+
+        serialize_model("BernoulliNB", &state)
+    }
+
+    fn from_json(json: &str) -> Result<Self> {
+        let state: BernoulliNBState = deserialize_model(json, "BernoulliNB")?;
+
+        validate_nonnegative_finite("BernoulliNB", "alpha", state.alpha)?;
+        if !state.binarize.is_finite() {
+            return Err(invalid_serialized_state(
+                "BernoulliNB has an invalid binarize threshold",
+            ));
+        }
+
+        let (feature_log_prob, feature_log_prob_neg) = match (
+            &state.classes,
+            &state.feature_log_prob,
+            &state.feature_log_prob_neg,
+            &state.priors,
+        ) {
+            (None, None, None, None) => (None, None),
+            (Some(classes), Some(_), Some(_), Some(priors)) => {
+                validate_sorted_classes("BernoulliNB", classes, 2)?;
+                validate_priors("BernoulliNB", classes, priors)?;
+
+                let positive_rows = state.feature_log_prob.ok_or_else(|| {
+                    invalid_serialized_state(
+                        "BernoulliNB is missing positive feature log probabilities",
+                    )
+                })?;
+                let negative_rows = state.feature_log_prob_neg.ok_or_else(|| {
+                    invalid_serialized_state(
+                        "BernoulliNB is missing negative feature log probabilities",
+                    )
+                })?;
+
+                let log_pos = decode_log_probability_matrix(
+                    "BernoulliNB",
+                    "positive feature log probabilities",
+                    positive_rows,
+                )?;
+                let log_neg = decode_log_probability_matrix(
+                    "BernoulliNB",
+                    "negative feature log probabilities",
+                    negative_rows,
+                )?;
+
+                if log_pos.nrows() != classes.len() || log_pos.ncols() == 0 {
+                    return Err(invalid_serialized_state(
+                        "BernoulliNB feature log probability dimensions do not match its classes",
+                    ));
+                }
+
+                validate_bernoulli_log_prob(&log_pos, &log_neg)?;
+                (Some(log_pos), Some(log_neg))
+            }
+            _ => {
+                return Err(invalid_serialized_state(
+                    "BernoulliNB has inconsistent fitted and unfitted state",
+                ));
+            }
+        };
+
+        Ok(Self {
+            alpha: state.alpha,
+            binarize: state.binarize,
+            classes: state.classes,
+            feature_log_prob,
+            feature_log_prob_neg,
+            priors: state.priors,
+        })
     }
 }

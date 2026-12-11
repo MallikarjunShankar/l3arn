@@ -1,9 +1,13 @@
+use std::collections::BTreeSet;
+
 use ndarray::{Array1, Array2, ArrayView1};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{MlError, Result};
 use crate::math::{cholesky, log_sum_exp};
+use crate::serialization::{deserialize_model, serialize_model, ModelSerialization};
 use crate::traits::{Clusterer, Predictor};
 
 #[derive(Debug, Clone)]
@@ -516,7 +520,7 @@ impl Clusterer for DBSCAN {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Linkage {
     Single,
     Complete,
@@ -717,7 +721,7 @@ impl Clusterer for AgglomerativeClustering {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum CovarianceType {
     #[default]
     Full,
@@ -962,7 +966,11 @@ fn gmm_m_step(
         }
         for a in 0..d {
             for b in a..d {
-                let v = if raw[c] > 0.0 { cov[[a, b]] / raw[c] } else { 0.0 };
+                let v = if raw[c] > 0.0 {
+                    cov[[a, b]] / raw[c]
+                } else {
+                    0.0
+                };
                 cov[[a, b]] = v;
                 cov[[b, a]] = v;
             }
@@ -1129,5 +1137,486 @@ impl Predictor for GaussianMixture {
 
         let log_prob = gmm_log_prob(x, weights, means, covs, self.covariance_type)?;
         Ok(argmax_rows(&log_prob))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct KMeansState {
+    n_clusters: usize,
+    n_init: usize,
+    max_iter: usize,
+    tol: f64,
+    seed: Option<u64>,
+    centroids: Option<Array2<f64>>,
+    labels: Option<Array1<usize>>,
+    inertia: Option<f64>,
+    n_iter: Option<usize>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct DBSCANState {
+    eps: f64,
+    min_samples: usize,
+    labels: Option<Array1<usize>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AgglomerativeClusteringState {
+    n_clusters: usize,
+    linkage: Linkage,
+    labels: Option<Array1<usize>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct GaussianMixtureState {
+    n_components: usize,
+    max_iter: usize,
+    tol: f64,
+    reg_covar: f64,
+    covariance_type: CovarianceType,
+    seed: Option<u64>,
+    weights: Option<Array1<f64>>,
+    means: Option<Array2<f64>>,
+    covariances: Option<Vec<Array2<f64>>>,
+    labels: Option<Array1<usize>>,
+    n_iter: Option<usize>,
+}
+
+fn invalid_serialized_state(message: impl Into<String>) -> MlError {
+    MlError::Serialization(message.into())
+}
+
+fn validate_finite_nonnegative(
+    estimator: &str,
+    parameter: &str,
+    value: f64,
+) -> Result<()> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(invalid_serialized_state(format!(
+            "{estimator} has an invalid {parameter}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_finite_positive(
+    estimator: &str,
+    parameter: &str,
+    value: f64,
+) -> Result<()> {
+    if !value.is_finite() || value <= 0.0 {
+        return Err(invalid_serialized_state(format!(
+            "{estimator} has an invalid {parameter}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_contiguous_labels(
+    estimator: &str,
+    labels: &Array1<usize>,
+    expected_clusters: Option<usize>,
+    allow_noise: bool,
+) -> Result<()> {
+    if labels.is_empty() {
+        return Err(invalid_serialized_state(format!(
+            "{estimator} has an empty label array"
+        )));
+    }
+
+    let mut unique = BTreeSet::new();
+    for &label in labels {
+        if allow_noise && label == NOISE {
+            continue;
+        }
+        unique.insert(label);
+    }
+
+    if let Some(expected) = expected_clusters {
+        if unique.len() != expected {
+            return Err(invalid_serialized_state(format!(
+                "{estimator} label count does not match n_clusters"
+            )));
+        }
+    }
+
+    for (expected, &label) in unique.iter().enumerate() {
+        if label != expected {
+            return Err(invalid_serialized_state(format!(
+                "{estimator} contains invalid or non-contiguous cluster labels"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+impl ModelSerialization for KMeans {
+    fn to_json(&self) -> Result<String> {
+        let state = KMeansState {
+            n_clusters: self.n_clusters,
+            n_init: self.n_init,
+            max_iter: self.max_iter,
+            tol: self.tol,
+            seed: self.seed,
+            centroids: self.centroids.clone(),
+            labels: self.labels.clone(),
+            inertia: self.inertia,
+            n_iter: self.n_iter,
+        };
+
+        serialize_model("KMeans", &state)
+    }
+
+    fn from_json(json: &str) -> Result<Self> {
+        let state: KMeansState = deserialize_model(json, "KMeans")?;
+
+        if state.n_clusters == 0 {
+            return Err(invalid_serialized_state(
+                "KMeans has an invalid n_clusters",
+            ));
+        }
+        if state.n_init == 0 {
+            return Err(invalid_serialized_state("KMeans has an invalid n_init"));
+        }
+        if state.max_iter == 0 {
+            return Err(invalid_serialized_state(
+                "KMeans has an invalid max_iter",
+            ));
+        }
+        validate_finite_nonnegative("KMeans", "tol", state.tol)?;
+
+        match (
+            &state.centroids,
+            &state.labels,
+            state.inertia,
+            state.n_iter,
+        ) {
+            (None, None, None, None) => {}
+            (Some(centroids), Some(labels), Some(inertia), Some(n_iter)) => {
+                if centroids.nrows() != state.n_clusters || centroids.ncols() == 0 {
+                    return Err(invalid_serialized_state(
+                        "KMeans centroid dimensions do not match n_clusters",
+                    ));
+                }
+
+                if centroids.iter().any(|value| !value.is_finite()) {
+                    return Err(invalid_serialized_state(
+                        "KMeans contains non-finite centroids",
+                    ));
+                }
+
+                if labels.is_empty() || labels.len() < state.n_clusters {
+                    return Err(invalid_serialized_state(
+                        "KMeans has an invalid label array",
+                    ));
+                }
+
+                if labels.iter().any(|&label| label >= state.n_clusters) {
+                    return Err(invalid_serialized_state(
+                        "KMeans contains an invalid cluster label",
+                    ));
+                }
+
+                if !inertia.is_finite() || inertia < 0.0 {
+                    return Err(invalid_serialized_state(
+                        "KMeans has an invalid inertia",
+                    ));
+                }
+
+                if n_iter == 0 || n_iter > state.max_iter {
+                    return Err(invalid_serialized_state(
+                        "KMeans has an invalid iteration count",
+                    ));
+                }
+            }
+            _ => {
+                return Err(invalid_serialized_state(
+                    "KMeans has inconsistent fitted and unfitted state",
+                ));
+            }
+        }
+
+        Ok(Self {
+            n_clusters: state.n_clusters,
+            n_init: state.n_init,
+            max_iter: state.max_iter,
+            tol: state.tol,
+            seed: state.seed,
+            centroids: state.centroids,
+            labels: state.labels,
+            inertia: state.inertia,
+            n_iter: state.n_iter,
+        })
+    }
+}
+
+impl ModelSerialization for DBSCAN {
+    fn to_json(&self) -> Result<String> {
+        let state = DBSCANState {
+            eps: self.eps,
+            min_samples: self.min_samples,
+            labels: self.labels.clone(),
+        };
+
+        serialize_model("DBSCAN", &state)
+    }
+
+    fn from_json(json: &str) -> Result<Self> {
+        let state: DBSCANState = deserialize_model(json, "DBSCAN")?;
+
+        validate_finite_positive("DBSCAN", "eps", state.eps)?;
+
+        if state.min_samples == 0 {
+            return Err(invalid_serialized_state(
+                "DBSCAN has an invalid min_samples",
+            ));
+        }
+
+        if let Some(labels) = &state.labels {
+            validate_contiguous_labels("DBSCAN", labels, None, true)?;
+        }
+
+        Ok(Self {
+            eps: state.eps,
+            min_samples: state.min_samples,
+            labels: state.labels,
+        })
+    }
+}
+
+impl ModelSerialization for AgglomerativeClustering {
+    fn to_json(&self) -> Result<String> {
+        let state = AgglomerativeClusteringState {
+            n_clusters: self.n_clusters,
+            linkage: self.linkage,
+            labels: self.labels.clone(),
+        };
+
+        serialize_model("AgglomerativeClustering", &state)
+    }
+
+    fn from_json(json: &str) -> Result<Self> {
+        let state: AgglomerativeClusteringState =
+            deserialize_model(json, "AgglomerativeClustering")?;
+
+        if state.n_clusters == 0 {
+            return Err(invalid_serialized_state(
+                "AgglomerativeClustering has an invalid n_clusters",
+            ));
+        }
+
+        if let Some(labels) = &state.labels {
+            if state.n_clusters > labels.len() {
+                return Err(invalid_serialized_state(
+                    "AgglomerativeClustering n_clusters exceeds the fitted sample count",
+                ));
+            }
+
+            validate_contiguous_labels(
+                "AgglomerativeClustering",
+                labels,
+                Some(state.n_clusters),
+                false,
+            )?;
+        }
+
+        Ok(Self {
+            n_clusters: state.n_clusters,
+            linkage: state.linkage,
+            labels: state.labels,
+        })
+    }
+}
+
+fn validate_gmm_covariances(
+    covariance_type: CovarianceType,
+    covariances: &[Array2<f64>],
+    n_components: usize,
+    n_features: usize,
+) -> Result<()> {
+    if covariances.len() != n_components {
+        return Err(invalid_serialized_state(
+            "GaussianMixture covariance count does not match n_components",
+        ));
+    }
+
+    for (component, covariance) in covariances.iter().enumerate() {
+        if covariance.nrows() != n_features || covariance.ncols() != n_features {
+            return Err(invalid_serialized_state(format!(
+                "GaussianMixture covariance dimensions are invalid for component {component}"
+            )));
+        }
+
+        if covariance.iter().any(|value| !value.is_finite()) {
+            return Err(invalid_serialized_state(format!(
+                "GaussianMixture covariance contains non-finite values for component {component}"
+            )));
+        }
+
+        match covariance_type {
+            CovarianceType::Full => {
+                for row in 0..n_features {
+                    for column in (row + 1)..n_features {
+                        if covariance[[row, column]] != covariance[[column, row]] {
+                            return Err(invalid_serialized_state(format!(
+                                "GaussianMixture covariance is not symmetric for component {component}"
+                            )));
+                        }
+                    }
+                }
+
+                if cholesky(covariance).is_err() {
+                    return Err(invalid_serialized_state(format!(
+                        "GaussianMixture covariance is not positive definite for component {component}"
+                    )));
+                }
+            }
+            CovarianceType::Diag => {
+                for row in 0..n_features {
+                    if covariance[[row, row]] <= 0.0 {
+                        return Err(invalid_serialized_state(format!(
+                            "GaussianMixture diagonal variance is not positive for component {component}"
+                        )));
+                    }
+
+                    for column in 0..n_features {
+                        if row != column && covariance[[row, column]] != 0.0 {
+                            return Err(invalid_serialized_state(format!(
+                                "GaussianMixture diagonal covariance has a non-zero off-diagonal value for component {component}"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+impl ModelSerialization for GaussianMixture {
+    fn to_json(&self) -> Result<String> {
+        let state = GaussianMixtureState {
+            n_components: self.n_components,
+            max_iter: self.max_iter,
+            tol: self.tol,
+            reg_covar: self.reg_covar,
+            covariance_type: self.covariance_type,
+            seed: self.seed,
+            weights: self.weights.clone(),
+            means: self.means.clone(),
+            covariances: self.covariances.clone(),
+            labels: self.labels.clone(),
+            n_iter: self.n_iter,
+        };
+
+        serialize_model("GaussianMixture", &state)
+    }
+
+    fn from_json(json: &str) -> Result<Self> {
+        let state: GaussianMixtureState = deserialize_model(json, "GaussianMixture")?;
+
+        if state.n_components == 0 {
+            return Err(invalid_serialized_state(
+                "GaussianMixture has an invalid n_components",
+            ));
+        }
+        if state.max_iter == 0 {
+            return Err(invalid_serialized_state(
+                "GaussianMixture has an invalid max_iter",
+            ));
+        }
+        validate_finite_nonnegative("GaussianMixture", "tol", state.tol)?;
+        validate_finite_nonnegative("GaussianMixture", "reg_covar", state.reg_covar)?;
+
+        match (
+            &state.weights,
+            &state.means,
+            &state.covariances,
+            &state.labels,
+            state.n_iter,
+        ) {
+            (None, None, None, None, None) => {}
+            (Some(weights), Some(means), Some(covariances), Some(labels), Some(n_iter)) => {
+                if weights.len() != state.n_components {
+                    return Err(invalid_serialized_state(
+                        "GaussianMixture weight dimensions do not match n_components",
+                    ));
+                }
+
+                if means.nrows() != state.n_components || means.ncols() == 0 {
+                    return Err(invalid_serialized_state(
+                        "GaussianMixture mean dimensions do not match n_components",
+                    ));
+                }
+
+                if weights
+                    .iter()
+                    .any(|weight| !weight.is_finite() || *weight <= 0.0 || *weight > 1.0)
+                {
+                    return Err(invalid_serialized_state(
+                        "GaussianMixture contains invalid mixture weights",
+                    ));
+                }
+
+                let weight_sum: f64 = weights.iter().sum();
+                if !weight_sum.is_finite() || (weight_sum - 1.0).abs() > 1e-8 {
+                    return Err(invalid_serialized_state(
+                        "GaussianMixture weights do not sum to one",
+                    ));
+                }
+
+                if means.iter().any(|value| !value.is_finite()) {
+                    return Err(invalid_serialized_state(
+                        "GaussianMixture contains non-finite means",
+                    ));
+                }
+
+                validate_gmm_covariances(
+                    state.covariance_type,
+                    covariances,
+                    state.n_components,
+                    means.ncols(),
+                )?;
+
+                if labels.is_empty() || labels.len() < state.n_components {
+                    return Err(invalid_serialized_state(
+                        "GaussianMixture has an invalid label array",
+                    ));
+                }
+
+                if labels.iter().any(|&label| label >= state.n_components) {
+                    return Err(invalid_serialized_state(
+                        "GaussianMixture contains an invalid component label",
+                    ));
+                }
+
+                if n_iter == 0 || n_iter > state.max_iter {
+                    return Err(invalid_serialized_state(
+                        "GaussianMixture has an invalid iteration count",
+                    ));
+                }
+            }
+            _ => {
+                return Err(invalid_serialized_state(
+                    "GaussianMixture has inconsistent fitted and unfitted state",
+                ));
+            }
+        }
+
+        Ok(Self {
+            n_components: state.n_components,
+            max_iter: state.max_iter,
+            tol: state.tol,
+            reg_covar: state.reg_covar,
+            covariance_type: state.covariance_type,
+            seed: state.seed,
+            weights: state.weights,
+            means: state.means,
+            covariances: state.covariances,
+            labels: state.labels,
+            n_iter: state.n_iter,
+        })
     }
 }
