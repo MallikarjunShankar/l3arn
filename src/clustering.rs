@@ -363,3 +363,154 @@ impl Predictor for KMeans {
         Ok(labels)
     }
 }
+
+pub const NOISE: usize = usize::MAX;
+
+#[derive(Debug, Clone)]
+pub struct DBSCAN {
+    eps: f64,
+    min_samples: usize,
+    labels: Option<Array1<usize>>,
+}
+
+impl Default for DBSCAN {
+    fn default() -> Self {
+        Self {
+            eps: 0.5,
+            min_samples: 5,
+            labels: None,
+        }
+    }
+}
+
+impl DBSCAN {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_eps(mut self, eps: f64) -> Self {
+        self.eps = eps;
+        self
+    }
+
+    pub fn with_min_samples(mut self, min_samples: usize) -> Self {
+        self.min_samples = min_samples;
+        self
+    }
+}
+
+fn euclidean(a: ArrayView1<f64>, b: ArrayView1<f64>) -> f64 {
+    a.iter()
+        .zip(b.iter())
+        .fold(0.0_f64, |acc, (p, q)| acc.hypot(p - q))
+}
+
+fn region_query(x: &Array2<f64>, i: usize, eps: f64) -> Result<Vec<usize>> {
+    let mut out = Vec::new();
+    let row = x.row(i);
+    for j in 0..x.nrows() {
+        let d = euclidean(row, x.row(j));
+        if !d.is_finite() {
+            return Err(MlError::NonFiniteValue {
+                context: "distance overflowed".to_string(),
+            });
+        }
+        if d <= eps {
+            out.push(j);
+        }
+    }
+    Ok(out)
+}
+
+impl Clusterer for DBSCAN {
+    fn fit(&mut self, x: &Array2<f64>) -> Result<()> {
+        if !self.eps.is_finite() || self.eps <= 0.0 {
+            return Err(MlError::InvalidParameter {
+                name: "eps",
+                reason: format!("must be finite and positive, got {}", self.eps),
+            });
+        }
+        if self.min_samples == 0 {
+            return Err(MlError::InvalidParameter {
+                name: "min_samples",
+                reason: "must be at least 1".to_string(),
+            });
+        }
+        if x.nrows() == 0 || x.ncols() == 0 {
+            return Err(MlError::EmptyInput {
+                context: "input matrix has no rows or no columns".to_string(),
+            });
+        }
+        if x.iter().any(|v| !v.is_finite()) {
+            return Err(MlError::NonFiniteValue {
+                context: "input matrix".to_string(),
+            });
+        }
+
+        let n = x.nrows();
+        let mut labels = vec![NOISE; n];
+        let mut visited = vec![false; n];
+        let mut queued = vec![false; n];
+        let mut cluster = 0usize;
+
+        for i in 0..n {
+            if visited[i] {
+                continue;
+            }
+            visited[i] = true;
+            let neighbors = region_query(x, i, self.eps)?;
+            if neighbors.len() < self.min_samples {
+                continue;
+            }
+
+            labels[i] = cluster;
+            queued[i] = true;
+            let mut touched = vec![i];
+            let mut queue: Vec<usize> = Vec::new();
+            for &q in &neighbors {
+                if !queued[q] {
+                    queued[q] = true;
+                    touched.push(q);
+                    queue.push(q);
+                }
+            }
+
+            let mut head = 0usize;
+            while head < queue.len() {
+                let p = queue[head];
+                head += 1;
+                if labels[p] == NOISE {
+                    labels[p] = cluster;
+                }
+                if visited[p] {
+                    continue;
+                }
+                visited[p] = true;
+                let p_neighbors = region_query(x, p, self.eps)?;
+                if p_neighbors.len() >= self.min_samples {
+                    for &q in &p_neighbors {
+                        if !queued[q] {
+                            queued[q] = true;
+                            touched.push(q);
+                            queue.push(q);
+                        }
+                    }
+                }
+            }
+
+            for t in touched {
+                queued[t] = false;
+            }
+            cluster += 1;
+        }
+
+        self.labels = Some(Array1::from_vec(labels));
+        Ok(())
+    }
+
+    fn labels(&self) -> Result<&Array1<usize>> {
+        self.labels.as_ref().ok_or(MlError::NotFitted {
+            estimator: "DBSCAN",
+        })
+    }
+}
